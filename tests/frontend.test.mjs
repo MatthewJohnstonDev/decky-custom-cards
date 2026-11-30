@@ -190,4 +190,10 @@ test("findCardElementFromNode resolves parent card container and never <img>", (
   card.parentElement = outerCardWrapper;
   outerCardWrapper.parentElement = shelf;
   assert.equal(resolveCardScopeElement(card), outerCardWrapper);
+
+  // A narrow document with one card still cannot be used as a card wrapper.
+  const body = makeNode("BODY", { width: 200, height: 300 });
+  body.children.push(outerCardWrapper);
+  outerCardWrapper.parentElement = body;
+  assert.equal(resolveCardScopeElement(card), outerCardWrapper);
 });

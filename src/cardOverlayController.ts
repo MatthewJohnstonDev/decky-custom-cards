@@ -16,7 +16,6 @@ import {
   resolveCardScopeElement,
 } from "./utils/appIdExtractor";
 import {
-  collectActiveMetrics,
   detectRouteSurface,
   formatDiskSize,
   formatHltbShort,
@@ -33,6 +32,17 @@ import {
   fetchLocalAchievements,
   resolveSPWindow,
 } from "./utils/steamClient";
+
+const SCAN_INTERVAL_MS = 2000;
+const SCAN_THROTTLE_MS = 150;
+const RETRY_MS = 120_000;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
 
 type SettingsListener = (settings: PluginSettings) => void;
 type DiagnosticsListener = (diag: DiagnosticsSnapshot) => void;
@@ -51,7 +61,13 @@ export class CardOverlayController {
   private spWin: Window | null = null;
   private styleEl: HTMLStyleElement | null = null;
   private observer: MutationObserver | null = null;
-  private rafScheduled = false;
+  private imageObserver: IntersectionObserver | null = null;
+  private nearbyImages = new Set<HTMLImageElement>();
+  private focusIntervalId: number | null = null;
+  private scanTimeoutId: number | null = null;
+  private attachedBody: HTMLElement | null = null;
+  private lifecycle = 0;
+  private cacheGeneration = 0;
   private sweepIntervalId: number | null = null;
   private running = false;
   private lastSurface: RouteSurface = "other";
@@ -75,14 +91,20 @@ export class CardOverlayController {
 
   private activeCards = new Map<HTMLElement, number>();
   private cardScopes = new Map<HTMLElement, HTMLElement>();
+  private renderStates = new WeakMap<HTMLElement, {
+    key: string;
+    overlay: HTMLElement | null;
+  }>();
   private focusedCard: HTMLElement | null = null;
 
-  private protonCache = new Map<number, string | null>();
-  private protonInflight = new Set<number>();
-  private hltbCache = new Map<number, HltbData>();
-  private hltbInflight = new Set<number>();
-  private achCache = new Map<number, AchievementProgress | null>();
+  private protonCache = new Map<number, CacheEntry<string | null>>();
+  private protonInflight = false;
+  private hltbCache = new Map<number, CacheEntry<HltbData | null>>();
+  private hltbInflight = false;
+  private achCache = new Map<number, CacheEntry<AchievementProgress | null>>();
   private achInflight = new Set<number>();
+
+  private onViewportChange = () => this.scheduleScan();
 
   private onFocusInBound = (ev: Event) => {
     const target = ev.target as Element | null;
@@ -92,10 +114,12 @@ export class CardOverlayController {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
+    const lifecycle = ++this.lifecycle;
 
+    const initialSettings = this.settings;
     try {
       const loaded = await call<[], PluginSettings>("get_settings");
-      if (loaded) {
+      if (loaded && lifecycle === this.lifecycle && this.settings === initialSettings) {
         this.settings = loaded;
         this.notifyListeners();
       }
@@ -103,22 +127,30 @@ export class CardOverlayController {
       // Keep default settings
     }
 
+    if (lifecycle !== this.lifecycle) return;
     this.attachToWindow();
     this.sweepIntervalId = window.setInterval(() => {
-      if (!this.running) return;
-      if (!this.spWin || !this.spWin.document?.body) {
-        this.attachToWindow();
-      }
-      this.syncGamepadFocus();
+      this.attachToWindow();
       this.scanVisibleCards();
-    }, 750);
+    }, SCAN_INTERVAL_MS);
+    this.focusIntervalId = window.setInterval(() => {
+      if (this.activeCards.size && this.settings.visibilityMode !== "always") {
+        this.syncGamepadFocus();
+      }
+    }, 250);
   }
 
   stop(): void {
     this.running = false;
+    this.lifecycle += 1;
+    this.cancelScheduledScan();
     if (this.sweepIntervalId !== null) {
       window.clearInterval(this.sweepIntervalId);
       this.sweepIntervalId = null;
+    }
+    if (this.focusIntervalId !== null) {
+      window.clearInterval(this.focusIntervalId);
+      this.focusIntervalId = null;
     }
     this.detachListeners();
     this.clearAllOverlays();
@@ -155,8 +187,7 @@ export class CardOverlayController {
   forceRescan(): DiagnosticsSnapshot {
     this.attachToWindow();
     this.applyStyles();
-    this.syncGamepadFocus();
-    this.scanVisibleCards();
+    this.scanVisibleCards(true);
     return this.diagnostics;
   }
 
@@ -167,7 +198,9 @@ export class CardOverlayController {
       this.diagnostics.surface === next.surface &&
       this.diagnostics.imgsScanned === next.imgsScanned &&
       this.diagnostics.cardsMatched === next.cardsMatched &&
-      this.diagnostics.overlaysRendered === next.overlaysRendered;
+      this.diagnostics.overlaysRendered === next.overlaysRendered &&
+      this.diagnostics.sampleAppIds.length === next.sampleAppIds.length &&
+      this.diagnostics.sampleAppIds.every((id, index) => id === next.sampleAppIds[index]);
     this.diagnostics = next;
     if (same) return;
     for (const listener of this.diagnosticsListeners) {
@@ -242,6 +275,7 @@ export class CardOverlayController {
   }
 
   clearClientCaches(): void {
+    this.cacheGeneration += 1;
     this.protonCache.clear();
     this.hltbCache.clear();
     this.achCache.clear();
@@ -251,38 +285,105 @@ export class CardOverlayController {
   private attachToWindow(): void {
     const win = resolveSPWindow(this.spWin?.document);
     if (!win || !win.document?.head || !win.document?.body) return;
-    if (this.spWin === win && this.observer) return;
+    if (this.spWin === win && this.attachedBody === win.document.body) return;
 
     this.detachListeners();
+    this.clearAllOverlays();
+    this.styleEl?.remove();
+    this.styleEl = null;
     this.spWin = win;
     this.applyStyles();
 
     const doc = win.document;
+    this.attachedBody = doc.body;
     doc.addEventListener("focusin", this.onFocusInBound, true);
+    doc.addEventListener("load", this.onViewportChange, true);
+    win.addEventListener("resize", this.onViewportChange);
+    win.addEventListener("hashchange", this.onViewportChange);
+    win.addEventListener("popstate", this.onViewportChange);
 
-    const ObserverCtor =
-      (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver ??
-      MutationObserver;
-    const observer = new ObserverCtor(() => {
-      this.scheduleScan();
+    const IntersectionObserverCtor = (win as Window & typeof globalThis).IntersectionObserver;
+    if (IntersectionObserverCtor) {
+      const imageObserver = new IntersectionObserverCtor((entries) => {
+        if (this.imageObserver !== imageObserver) return;
+        for (const entry of entries) {
+          const img = entry.target as HTMLImageElement;
+          if (entry.isIntersecting && doc.body?.contains(img)) this.nearbyImages.add(img);
+          else this.nearbyImages.delete(img);
+        }
+        this.scheduleScan();
+      }, { rootMargin: "120px" });
+      this.imageObserver = imageObserver;
+      doc.body.querySelectorAll("img").forEach((img) => imageObserver.observe(img));
+    } else {
+      doc.addEventListener("scroll", this.onViewportChange, { capture: true, passive: true });
+    }
+
+    const ObserverCtor = (win as Window & typeof globalThis).MutationObserver ?? MutationObserver;
+    const observer = new ObserverCtor((records) => {
+      let affectsCards = false;
+      for (const record of records) {
+        if ((record.target as Element).closest?.(".dcc-overlay")) continue;
+        if (record.type === "attributes") {
+          affectsCards = true;
+          continue;
+        }
+        for (const node of Array.from(record.removedNodes)) {
+          affectsCards = this.trackImagesIn(node, doc.body) || affectsCards;
+        }
+        for (const node of Array.from(record.addedNodes)) {
+          affectsCards = this.trackImagesIn(node, doc.body) || affectsCards;
+        }
+      }
+      if (affectsCards) this.scheduleScan();
     });
     observer.observe(doc.body, {
       childList: true,
       subtree: true,
+      attributes: true,
+      attributeFilter: ["src", "srcset", "data-appid", "data-app-id"],
     });
     this.observer = observer;
 
     this.scheduleScan();
   }
 
+  private trackImagesIn(node: Node, body: HTMLElement): boolean {
+    if (node.nodeType !== 1) return false;
+    const element = node as Element;
+    if (element.classList.contains("dcc-overlay")) return false;
+    const observer = this.imageObserver;
+    if (observer) {
+      const track = (img: HTMLImageElement) => {
+        if (body.contains(img)) observer.observe(img);
+        else {
+          observer.unobserve(img);
+          this.nearbyImages.delete(img);
+        }
+      };
+      if (element.tagName === "IMG") track(element as HTMLImageElement);
+      else element.querySelectorAll("img").forEach(track);
+    }
+    return true;
+  }
+
   private detachListeners(): void {
+    this.imageObserver?.disconnect();
+    this.imageObserver = null;
+    this.nearbyImages.clear();
     if (this.observer) {
       this.observer.disconnect();
       this.observer = null;
     }
-    if (this.spWin?.document) {
-      this.spWin.document.removeEventListener("focusin", this.onFocusInBound, true);
-    }
+    const doc = this.attachedBody?.ownerDocument;
+    const win = this.spWin;
+    doc?.removeEventListener("focusin", this.onFocusInBound, true);
+    doc?.removeEventListener("scroll", this.onViewportChange, true);
+    doc?.removeEventListener("load", this.onViewportChange, true);
+    win?.removeEventListener("resize", this.onViewportChange);
+    win?.removeEventListener("hashchange", this.onViewportChange);
+    win?.removeEventListener("popstate", this.onViewportChange);
+    this.attachedBody = null;
   }
 
   private applyStyles(): void {
@@ -294,38 +395,52 @@ export class CardOverlayController {
       style.id = STYLE_ELEMENT_ID;
       doc.head.appendChild(style);
     }
-    style.textContent = buildOverlayStyles(this.settings);
+    const css = buildOverlayStyles(this.settings);
+    if (style.textContent !== css) style.textContent = css;
     this.styleEl = style;
   }
 
+  private cancelScheduledScan(): void {
+    if (this.scanTimeoutId === null) return;
+    window.clearTimeout(this.scanTimeoutId);
+    this.scanTimeoutId = null;
+  }
+
   private scheduleScan(): void {
-    if (this.rafScheduled || !this.spWin) return;
-    this.rafScheduled = true;
-    this.spWin.requestAnimationFrame(() => {
-      this.rafScheduled = false;
-      if (this.running) {
-        this.scanVisibleCards();
-      }
-    });
+    if (this.scanTimeoutId !== null || !this.spWin || !this.running || !this.settings.enabled) return;
+    this.scanTimeoutId = window.setTimeout(() => {
+      this.scanTimeoutId = null;
+      this.scanVisibleCards();
+    }, SCAN_THROTTLE_MS);
   }
 
   private updateFocusedFromElement(target: Element | null): void {
-    if (!target) {
+    if (!target || !this.settings.enabled || this.settings.visibilityMode === "always") {
       this.setFocusedCard(null);
       return;
     }
+    let wrapperMatch: HTMLElement | null = null;
+    let ambiguousWrapper = false;
     for (const [card] of this.activeCards) {
-      if (card === target || target.contains(card) || card.contains(target)) {
+      if (card.contains(target)) {
         this.setFocusedCard(card);
         return;
       }
+      const scope = this.cardScopes.get(card);
+      if (scope?.contains(target) && target.contains(card)) {
+        ambiguousWrapper ||= wrapperMatch !== null;
+        wrapperMatch = card;
+      }
     }
-    const match = findCardElementFromNode(target);
-    this.setFocusedCard(match?.element ?? null);
+    this.setFocusedCard(ambiguousWrapper ? null : wrapperMatch);
   }
 
   private syncGamepadFocus(): void {
-    const focused = getFocusedGamepadElement() ?? this.spWin?.document?.activeElement ?? null;
+    const doc = this.spWin?.document;
+    const gamepadFocus = this.settings.visibilityMode === "always" ? null : getFocusedGamepadElement();
+    const focused = gamepadFocus?.isConnected && gamepadFocus.ownerDocument === doc
+      ? gamepadFocus
+      : doc?.activeElement ?? null;
     this.updateFocusedFromElement(focused);
   }
 
@@ -345,7 +460,7 @@ export class CardOverlayController {
       this.clearAllOverlays();
       return;
     }
-    this.scanVisibleCards();
+    this.scheduleScan();
   }
 
   private clearAllOverlays(): void {
@@ -360,74 +475,6 @@ export class CardOverlayController {
     }
   }
 
-  private restoreNativeBadgesIn(root: Element | null | undefined): void {
-    if (!root || typeof root.querySelectorAll !== "function") return;
-    const tagged = root.querySelectorAll('[data-dcc-hidden-native="1"]');
-    for (let i = 0; i < tagged.length; i += 1) {
-      tagged[i].removeAttribute("data-dcc-hidden-native");
-    }
-  }
-
-  private syncNativeBadgeVisibility(scopeEl: HTMLElement, card: HTMLElement): void {
-    if (!this.settings.hideNativeDeckBadge) {
-      this.restoreNativeBadgesIn(scopeEl);
-      return;
-    }
-
-    const nativeSelector =
-      '[class*="libraryassetimage_DeckVerified"], [class*="SteamDeckCompat"], [class*="DeckCompatBadge"], [class*="CompatCategory"], [class*="compatcategory_"], [class*="CompatIcon"], [class*="SVGIcon_SteamDeck"], [aria-label*="Steam Deck" i], [aria-label*="Deck Verified" i]';
-
-    const bySelector = scopeEl.querySelectorAll(nativeSelector);
-    for (let i = 0; i < bySelector.length; i += 1) {
-      const node = bySelector[i] as HTMLElement;
-      if (node.closest?.(".dcc-overlay")) continue;
-      if (node.querySelector?.("img")) continue;
-      node.setAttribute("data-dcc-hidden-native", "1");
-    }
-
-    const cardRect =
-      typeof card.getBoundingClientRect === "function" ? card.getBoundingClientRect() : null;
-    if (!cardRect || cardRect.width <= 0 || cardRect.height <= 0) return;
-
-    const svgs = scopeEl.querySelectorAll("svg");
-    for (let i = 0; i < svgs.length; i += 1) {
-      const svg = svgs[i];
-      if (svg.closest?.(".dcc-overlay")) continue;
-      if (svg.getAttribute("data-dcc-hidden-native") === "1") continue;
-      if (svg.closest?.('[data-dcc-hidden-native="1"]')) continue;
-
-      const sRect = svg.getBoundingClientRect();
-      if (sRect.width <= 0 || sRect.height <= 0) continue;
-      if (sRect.width > 40 || sRect.height > 40) continue;
-
-      const inBottomRightCorner =
-        sRect.right >= cardRect.right - 46 && sRect.bottom >= cardRect.bottom - 46;
-      const inBottomLeftCorner =
-        sRect.left <= cardRect.left + 46 && sRect.bottom >= cardRect.bottom - 46;
-      const inTopCorner = sRect.top <= cardRect.top + 46;
-
-      if (!inBottomRightCorner && !inBottomLeftCorner && !inTopCorner) continue;
-
-      // Also avoid hiding generic game-title/video overlays in the top corners; focus bottom corners for Verified icon
-      if (!inBottomRightCorner && !inBottomLeftCorner) continue;
-
-      let target: Element = svg;
-      const parent = svg.parentElement;
-      if (parent && parent !== card && parent !== scopeEl) {
-        const pRect = parent.getBoundingClientRect();
-        if (
-          pRect.width <= 46 &&
-          pRect.height <= 46 &&
-          !parent.querySelector("img") &&
-          !parent.querySelector(".dcc-overlay")
-        ) {
-          target = parent;
-        }
-      }
-      target.setAttribute("data-dcc-hidden-native", "1");
-    }
-  }
-
   private removeOverlayFromCard(card: HTMLElement): void {
     try {
       const existing = card.querySelector(":scope > .dcc-overlay");
@@ -438,11 +485,10 @@ export class CardOverlayController {
       }
       card.classList.remove("dcc-card-focused");
       card.classList.remove("dcc-card-scope");
-      this.restoreNativeBadgesIn(card);
+      this.renderStates.delete(card);
 
       const scope = this.cardScopes.get(card);
       if (scope) {
-        this.restoreNativeBadgesIn(scope);
         scope.classList.remove("dcc-card-scope");
         this.cardScopes.delete(card);
       }
@@ -451,7 +497,8 @@ export class CardOverlayController {
     }
   }
 
-  private scanVisibleCards(): void {
+  private scanVisibleCards(force = false): void {
+    this.cancelScheduledScan();
     if (!this.spWin?.document?.body) {
       this.notifyDiagnostics({
         spAttached: false,
@@ -491,14 +538,15 @@ export class CardOverlayController {
     }
 
     const doc = this.spWin.document;
-    const imgs = doc.body.querySelectorAll("img");
+    const imgs = this.imageObserver && !force
+      ? this.nearbyImages
+      : Array.from(doc.body.querySelectorAll("img"));
     const discovered = new Map<HTMLElement, number>();
     const vw = this.spWin.innerWidth || 1280;
     const vh = this.spWin.innerHeight || 800;
     let visibleImgs = 0;
 
-    for (let i = 0; i < imgs.length; i += 1) {
-      const img = imgs[i];
+    for (const img of imgs) {
       if (typeof img.getBoundingClientRect !== "function") continue;
       const rect = img.getBoundingClientRect();
       if (rect.width < 60 || rect.height < 60) continue;
@@ -521,6 +569,11 @@ export class CardOverlayController {
       }
     }
 
+    const scopes = new Map<HTMLElement, HTMLElement>();
+    if (this.settings.hideNativeDeckBadge || this.settings.visibilityMode !== "always") {
+      for (const [card] of discovered) scopes.set(card, resolveCardScopeElement(card));
+    }
+
     // Prune detached or invisible recycled cards
     for (const [card] of this.activeCards) {
       if (!card.isConnected || !discovered.has(card)) {
@@ -530,48 +583,54 @@ export class CardOverlayController {
     }
 
     const layout = resolveEffectiveLayout(this.lastSurface, this.settings);
-    const activeMetrics = collectActiveMetrics(this.settings);
-    const missingProton: number[] = [];
-    const missingHltb: Array<{ appId: number; name: string }> = [];
-    const missingAch: number[] = [];
+    const activeMetrics = new Set(Object.values(layout));
+    const now = Date.now();
+    const localById = new Map<number, LocalAppData | null>();
+    const missingProton = new Set<number>();
+    const missingHltb = new Map<number, string>();
+    const missingAch = new Set<number>();
     let overlaysRendered = 0;
 
     for (const [card, appId] of discovered) {
       this.activeCards.set(card, appId);
-      const scopeEl = resolveCardScopeElement(card);
-      this.cardScopes.set(card, scopeEl);
-      card.classList.add("dcc-card-scope");
-      scopeEl.classList.add("dcc-card-scope");
-      this.syncNativeBadgeVisibility(scopeEl, card);
+      const scopeEl = scopes.get(card) ?? card;
+      const previousScope = this.cardScopes.get(card);
+      if (previousScope !== scopeEl) {
+        previousScope?.classList.remove("dcc-card-scope");
+        this.cardScopes.set(card, scopeEl);
+      }
+      if (this.settings.hideNativeDeckBadge) scopeEl.classList.add("dcc-card-scope");
+      else scopeEl.classList.remove("dcc-card-scope");
 
-      const local = getLocalAppData(appId);
+      if (!localById.has(appId)) localById.set(appId, getLocalAppData(appId));
+      const local = localById.get(appId) ?? null;
       this.renderCardOverlay(card, appId, local, layout);
-      if (card.querySelector(":scope > .dcc-overlay")) {
+      if (this.renderStates.get(card)?.overlay) {
         overlaysRendered += 1;
       }
 
       if (!isNonSteamAppId(appId)) {
         if (
           activeMetrics.has("protondb") &&
-          !this.protonCache.has(appId) &&
-          !this.protonInflight.has(appId)
+          !this.protonInflight &&
+          (this.protonCache.get(appId)?.expiresAt ?? 0) <= now
         ) {
-          missingProton.push(appId);
+          missingProton.add(appId);
         }
         if (
           activeMetrics.has("hltb") &&
           local?.displayName &&
-          !this.hltbCache.has(appId) &&
-          !this.hltbInflight.has(appId)
+          !this.hltbInflight &&
+          (this.hltbCache.get(appId)?.expiresAt ?? 0) <= now
         ) {
-          missingHltb.push({ appId, name: local.displayName });
+          missingHltb.set(appId, local.displayName);
         }
         if (
           activeMetrics.has("achievements") &&
-          !this.achCache.has(appId) &&
+          (this.achCache.get(appId)?.expiresAt ?? 0) <= now &&
           !this.achInflight.has(appId)
         ) {
-          missingAch.push(appId);
+          missingAch.add(appId);
         }
       }
     }
@@ -586,83 +645,84 @@ export class CardOverlayController {
       sampleAppIds: Array.from(discovered.values()).slice(0, 4),
     });
 
-    if (missingProton.length > 0) this.queueProtonDb(missingProton);
-    if (missingHltb.length > 0) this.queueHltb(missingHltb);
-    if (missingAch.length > 0) this.queueAchievements(missingAch);
-  }
-
-  private queueProtonDb(appIds: number[]): void {
-    const batch = appIds.slice(0, 16);
-    batch.forEach((id) => this.protonInflight.add(id));
-    call<[number[]], { results: Record<string, string | null> }>("fetch_protondb_batch", batch)
-      .then((res) => {
-        if (res?.results) {
-          for (const id of batch) {
-            const val = res.results[String(id)];
-            this.protonCache.set(id, val ?? null);
-          }
-          this.rerenderMatchingCards(new Set(batch));
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        batch.forEach((id) => this.protonInflight.delete(id));
-      });
-  }
-
-  private queueHltb(games: Array<{ appId: number; name: string }>): void {
-    const batch = games.slice(0, 8);
-    batch.forEach((g) => this.hltbInflight.add(g.appId));
-    call<[Array<{ appId: number; name: string }>], { results: Record<string, HltbData> }>(
-      "fetch_hltb_batch",
-      batch
-    )
-      .then((res) => {
-        if (res?.results) {
-          const updatedIds = new Set<number>();
-          for (const g of batch) {
-            const entry = res.results[String(g.appId)];
-            if (entry) {
-              this.hltbCache.set(g.appId, entry);
-              updatedIds.add(g.appId);
-            }
-          }
-          if (updatedIds.size > 0) {
-            this.rerenderMatchingCards(updatedIds);
-          }
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        batch.forEach((g) => this.hltbInflight.delete(g.appId));
-      });
-  }
-
-  private queueAchievements(appIds: number[]): void {
-    for (const id of appIds.slice(0, 6)) {
-      this.achInflight.add(id);
-      fetchLocalAchievements(id)
-        .then((prog) => {
-          this.achCache.set(id, prog);
-          if (prog) {
-            this.rerenderMatchingCards(new Set([id]));
-          }
-        })
-        .catch(() => {
-          this.achCache.set(id, null);
-        })
-        .finally(() => {
-          this.achInflight.delete(id);
-        });
+    this.syncGamepadFocus();
+    if (missingProton.size > 0) this.queueProtonDb(Array.from(missingProton).slice(0, 16));
+    if (missingHltb.size > 0) {
+      const games = Array.from(missingHltb).slice(0, 8).map(([appId, name]) => ({ appId, name }));
+      this.queueHltb(games);
+    }
+    if (missingAch.size > 0) {
+      this.queueAchievements(Array.from(missingAch).slice(0, 6 - this.achInflight.size));
     }
   }
 
-  private rerenderMatchingCards(appIds: Set<number>): void {
-    const layout = resolveEffectiveLayout(this.lastSurface, this.settings);
-    for (const [card, aid] of this.activeCards) {
-      if (card.isConnected && appIds.has(aid)) {
-        this.renderCardOverlay(card, aid, getLocalAppData(aid), layout);
+  private async queueProtonDb(batch: number[]): Promise<void> {
+    this.protonInflight = true;
+    const generation = this.cacheGeneration;
+    let results: Record<string, string | null> = {};
+    try {
+      results = (await call<[number[]], { results: Record<string, string | null> }>(
+        "fetch_protondb_batch", batch
+      ))?.results ?? {};
+    } catch {
+      // Retry after the cooldown below.
+    } finally {
+      this.protonInflight = false;
+    }
+
+    if (generation === this.cacheGeneration) {
+      const now = Date.now();
+      for (const id of batch) {
+        const tier = results[id];
+        this.protonCache.set(id, {
+          value: tier === undefined ? this.protonCache.get(id)?.value ?? null : tier,
+          expiresAt: now + (tier ? 7 * DAY_MS : tier === null ? DAY_MS : RETRY_MS),
+        });
       }
+    }
+    this.scheduleScan();
+  }
+
+  private async queueHltb(batch: Array<{ appId: number; name: string }>): Promise<void> {
+    this.hltbInflight = true;
+    const generation = this.cacheGeneration;
+    let results: Record<string, HltbData> = {};
+    try {
+      results = (await call<[typeof batch], { results: Record<string, HltbData> }>(
+        "fetch_hltb_batch", batch
+      ))?.results ?? {};
+    } catch {
+      // Retry after the cooldown below.
+    } finally {
+      this.hltbInflight = false;
+    }
+
+    if (generation === this.cacheGeneration) {
+      const now = Date.now();
+      for (const { appId } of batch) {
+        const entry = results[appId];
+        const usable = entry && entry.status !== "error";
+        this.hltbCache.set(appId, {
+          value: usable ? entry : this.hltbCache.get(appId)?.value ?? null,
+          expiresAt: now + (usable ? 14 * DAY_MS : entry ? 6 * HOUR_MS : RETRY_MS),
+        });
+      }
+    }
+    this.scheduleScan();
+  }
+
+  private queueAchievements(appIds: number[]): void {
+    const generation = this.cacheGeneration;
+    for (const id of appIds) {
+      this.achInflight.add(id);
+      fetchLocalAchievements(id).then((value) => {
+        if (generation === this.cacheGeneration) {
+          this.achCache.set(id, { value, expiresAt: Date.now() + 300_000 });
+        }
+      }).finally(() => {
+        this.achInflight.delete(id);
+        this.scheduleScan();
+      });
     }
   }
 
@@ -675,10 +735,16 @@ export class CardOverlayController {
     const doc = card.ownerDocument;
     if (!doc) return;
 
-    const computedPos = this.spWin?.getComputedStyle?.(card)?.position;
-    if (computedPos === "static") {
-      card.style.position = "relative";
-      card.setAttribute("data-dcc-positioned", "1");
+    const key = JSON.stringify([
+      appId, layout, local?.isInstalled, local?.isNonSteam, local?.deckCategory,
+      local?.minutesPlayedForever, local?.sizeOnDiskBytes, local?.reviewPercent,
+      local?.releaseYear, formatRelativeLastPlayed(local?.lastPlayedTimestamp),
+      this.protonCache.get(appId)?.value, formatHltbShort(this.hltbCache.get(appId)?.value),
+      this.achCache.get(appId)?.value?.percent,
+    ]);
+    const previous = this.renderStates.get(card);
+    if (previous?.key === key && (!previous.overlay || previous.overlay.parentElement === card)) {
+      return;
     }
 
     const tl = this.renderMetricElement(doc, layout.topLeft, appId, local);
@@ -689,38 +755,26 @@ export class CardOverlayController {
     const barRight = this.renderMetricElement(doc, layout.bottomBarRight, appId, local);
     const hasBar = Boolean(barLeft || barRight);
 
-    let overlay = card.querySelector(":scope > .dcc-overlay") as HTMLDivElement | null;
+    let overlay = previous?.overlay;
     if (!tl && !tr && !bl && !br && !hasBar) {
-      if (overlay) overlay.remove();
+      overlay?.remove();
+      this.renderStates.set(card, { key, overlay: null });
       return;
     }
 
-    const signature = [
-      layout.topLeft,
-      layout.topRight,
-      layout.bottomLeft,
-      layout.bottomRight,
-      layout.bottomBarLeft,
-      layout.bottomBarRight,
-      tl?.textContent ?? tl?.getAttribute("aria-label") ?? "",
-      tr?.textContent ?? tr?.getAttribute("aria-label") ?? "",
-      bl?.textContent ?? bl?.getAttribute("aria-label") ?? "",
-      br?.textContent ?? br?.getAttribute("aria-label") ?? "",
-      barLeft?.textContent ?? "",
-      barRight?.textContent ?? "",
-    ].join("|");
-
-    if (overlay && overlay.getAttribute("data-dcc-sig") === signature) {
-      return;
+    if (this.spWin?.getComputedStyle?.(card)?.position === "static") {
+      card.style.position = "relative";
+      card.setAttribute("data-dcc-positioned", "1");
     }
 
+    if (overlay?.parentElement !== card) overlay = null;
     if (!overlay) {
       overlay = doc.createElement("div");
       card.appendChild(overlay);
     }
 
     overlay.className = hasBar ? "dcc-overlay dcc-overlay-has-bar" : "dcc-overlay";
-    overlay.setAttribute("data-dcc-sig", signature);
+    this.renderStates.set(card, { key, overlay });
     overlay.textContent = "";
 
     const appendCorner = (cls: string, node: HTMLElement | null) => {
@@ -823,7 +877,7 @@ export class CardOverlayController {
 
     if (metric === "protondb") {
       if (isNonSteamAppId(appId)) return null;
-      const info = getProtonDbBadgeInfo(this.protonCache.get(appId));
+      const info = getProtonDbBadgeInfo(this.protonCache.get(appId)?.value);
       if (!info) return null;
       const pill = doc.createElement("span");
       pill.className = `dcc-pill dcc-proton-${info.tier}`;
@@ -890,7 +944,7 @@ export class CardOverlayController {
     }
 
     if (metric === "achievements") {
-      const ach = this.achCache.get(appId);
+      const ach = this.achCache.get(appId)?.value;
       if (!ach) return null;
       const pill = doc.createElement("span");
       pill.className = "dcc-pill";
@@ -899,7 +953,7 @@ export class CardOverlayController {
     }
 
     if (metric === "hltb") {
-      const short = formatHltbShort(this.hltbCache.get(appId));
+      const short = formatHltbShort(this.hltbCache.get(appId)?.value);
       if (!short) return null;
       const pill = doc.createElement("span");
       pill.className = "dcc-pill";

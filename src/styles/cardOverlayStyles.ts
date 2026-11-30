@@ -38,19 +38,14 @@ export function buildOverlayStyles(settings: PluginSettings): string {
 
   const hideNativeCss = settings.hideNativeDeckBadge
     ? `
-[data-dcc-hidden-native="1"] {
-  display: none !important;
-  opacity: 0 !important;
-  visibility: hidden !important;
-  pointer-events: none !important;
-}
-.dcc-card-scope [class*="libraryassetimage_DeckVerified"],
-.dcc-card-scope [class*="SteamDeckCompat"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
-.dcc-card-scope [class*="DeckCompatBadge"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
-.dcc-card-scope [class*="CompatCategory"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
-.dcc-card-scope [class*="compatcategory_"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
-.dcc-card-scope [class*="CompatIcon"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
-.dcc-card-scope [class*="SVGIcon_SteamDeck"] {
+.dcc-card-scope :is(
+  [class*="libraryassetimage_DeckVerified"],
+  [class*="SteamDeckCompat"],
+  [class*="DeckCompatBadge"],
+  [class*="SVGIcon_SteamDeck"],
+  [aria-label="Deck Verified" i],
+  [aria-label="Deck Playable" i]
+):not(.dcc-deck-circle):not(img):not(:has(img, .dcc-overlay)) {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;

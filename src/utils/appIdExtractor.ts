@@ -9,6 +9,8 @@ const IMAGE_APPID_PATTERNS: RegExp[] = [
 ];
 
 const VOID_OR_MEDIA_TAGS = new Set([
+  "html",
+  "body",
   "img",
   "picture",
   "source",
@@ -310,7 +312,7 @@ export function resolveCardScopeElement(card: HTMLElement): HTMLElement {
   let scope: HTMLElement = card;
   let parent = card.parentElement;
   for (let i = 0; i < 2 && parent; i += 1) {
-    if (hasIgnoredClass(parent)) break;
+    if (isNonContainerTag(parent) || hasIgnoredClass(parent)) break;
     if (countDistinctImgAppIds(parent) > 1) break;
     if (typeof parent.getBoundingClientRect === "function") {
       const rect = parent.getBoundingClientRect();
