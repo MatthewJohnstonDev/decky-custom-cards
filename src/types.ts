@@ -26,6 +26,7 @@ export interface CardSlotLayout {
 }
 
 export interface PluginSettings {
+  settingsVersion?: number;
   enabled: boolean;
   showOnHome: boolean;
   showOnLibrary: boolean;
@@ -48,13 +49,14 @@ export const DEFAULT_CARD_LAYOUT: CardSlotLayout = {
 };
 
 export const DEFAULT_SETTINGS: PluginSettings = {
+  settingsVersion: 2,
   enabled: true,
   showOnHome: true,
   showOnLibrary: true,
   visibilityMode: "always",
   badgeScale: "normal",
   backgroundOpacity: 0.82,
-  hideNativeDeckBadge: false,
+  hideNativeDeckBadge: true,
   separateHomeLayout: false,
   libraryLayout: { ...DEFAULT_CARD_LAYOUT },
   homeLayout: { ...DEFAULT_CARD_LAYOUT },

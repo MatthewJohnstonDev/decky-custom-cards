@@ -38,11 +38,21 @@ export function buildOverlayStyles(settings: PluginSettings): string {
 
   const hideNativeCss = settings.hideNativeDeckBadge
     ? `
-[class*="libraryassetimage_DeckVerified"],
-[class*="SteamDeckCompat"],
-[class*="DeckCompatBadge"],
-[class*="compatcategory_"] {
+[data-dcc-hidden-native="1"] {
+  display: none !important;
   opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+.dcc-card-scope [class*="libraryassetimage_DeckVerified"],
+.dcc-card-scope [class*="SteamDeckCompat"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
+.dcc-card-scope [class*="DeckCompatBadge"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
+.dcc-card-scope [class*="CompatCategory"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
+.dcc-card-scope [class*="compatcategory_"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
+.dcc-card-scope [class*="CompatIcon"]:not(.dcc-overlay):not(.dcc-deck-circle):not(.dcc-pill),
+.dcc-card-scope [class*="SVGIcon_SteamDeck"] {
+  opacity: 0 !important;
+  visibility: hidden !important;
   pointer-events: none !important;
 }
 `

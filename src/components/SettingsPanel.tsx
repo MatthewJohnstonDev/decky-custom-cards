@@ -118,10 +118,17 @@ const MiniPreviewPill: React.FC<{ metric: CardMetric }> = ({ metric }) => {
   );
 };
 
+type SettingsView = "main" | "library_slots" | "home_slots" | "appearance";
+
+// Persisted across QAM remounts (e.g. when DropdownItem opens/closes a context menu overlay).
+let persistedView: SettingsView = "main";
+
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
-  const [view, setView] = useState<"main" | "library_slots" | "home_slots" | "appearance">(
-    "main"
-  );
+  const [view, setViewState] = useState<SettingsView>(() => persistedView);
+  const setView = (next: SettingsView) => {
+    persistedView = next;
+    setViewState(next);
+  };
   const [settings, setSettings] = useState<PluginSettings>(() => controller.getSettings());
   const [diag, setDiag] = useState<DiagnosticsSnapshot>(() => controller.getDiagnostics());
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
@@ -314,15 +321,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
           </PanelSectionRow>
 
           <PanelSectionRow>
-            <ToggleField
-              label="Hide Steam's Native Verified Badge"
-              description="Hide Steam's built-in corner checkmark when placing badges yourself."
-              checked={settings.hideNativeDeckBadge}
-              onChange={(val) => controller.updateSettings({ hideNativeDeckBadge: val })}
-            />
-          </PanelSectionRow>
-
-          <PanelSectionRow>
             <Field
               label="Cached External Data"
               childrenLayout="below"
@@ -388,6 +386,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
               opt?.data &&
               controller.updateSettings({ visibilityMode: opt.data as VisibilityMode })
             }
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Hide Steam's Native Verified Badge"
+            description="Prevents overlap with Steam's built-in Deck Verified corner icon."
+            checked={settings.hideNativeDeckBadge}
+            onChange={(val) => controller.updateSettings({ hideNativeDeckBadge: val })}
           />
         </PanelSectionRow>
 

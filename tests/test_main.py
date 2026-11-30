@@ -56,6 +56,17 @@ class PureHelpersTest(unittest.TestCase):
         self.assertEqual(cleaned["libraryLayout"]["topLeft"], "steam_reviews")
         self.assertEqual(cleaned["libraryLayout"]["topRight"], "protondb")  # fallback default
         self.assertEqual(cleaned["libraryLayout"]["bottomBarRight"], "hltb")
+        self.assertEqual(cleaned["settingsVersion"], 2)
+        self.assertTrue(cleaned["hideNativeDeckBadge"])
+
+        # Legacy v1 config with hideNativeDeckBadge=False migrates once to True
+        migrated = main.validate_settings({"hideNativeDeckBadge": False})
+        self.assertEqual(migrated["settingsVersion"], 2)
+        self.assertTrue(migrated["hideNativeDeckBadge"])
+
+        # Explicit v2 user toggle to False is respected
+        v2_off = main.validate_settings({"settingsVersion": 2, "hideNativeDeckBadge": False})
+        self.assertFalse(v2_off["hideNativeDeckBadge"])
 
     def test_parse_protondb_and_hltb_helpers(self):
         self.assertEqual(main.parse_protondb_tier({"tier": "Platinum"}), "platinum")

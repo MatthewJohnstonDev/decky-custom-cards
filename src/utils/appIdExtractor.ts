@@ -305,3 +305,21 @@ export function findCardElementFromNode(
   }
   return null;
 }
+
+export function resolveCardScopeElement(card: HTMLElement): HTMLElement {
+  let scope: HTMLElement = card;
+  let parent = card.parentElement;
+  for (let i = 0; i < 2 && parent; i += 1) {
+    if (hasIgnoredClass(parent)) break;
+    if (countDistinctImgAppIds(parent) > 1) break;
+    if (typeof parent.getBoundingClientRect === "function") {
+      const rect = parent.getBoundingClientRect();
+      if (rect.width > MAX_CARD_WIDTH || rect.height > MAX_CARD_HEIGHT) {
+        break;
+      }
+    }
+    scope = parent;
+    parent = parent.parentElement;
+  }
+  return scope;
+}

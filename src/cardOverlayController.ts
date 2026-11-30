@@ -10,7 +10,11 @@ import {
   type RouteSurface,
 } from "./types";
 import { buildOverlayStyles, STYLE_ELEMENT_ID } from "./styles/cardOverlayStyles";
-import { findCardElementFromNode, isNonSteamAppId } from "./utils/appIdExtractor";
+import {
+  findCardElementFromNode,
+  isNonSteamAppId,
+  resolveCardScopeElement,
+} from "./utils/appIdExtractor";
 import {
   collectActiveMetrics,
   detectRouteSurface,
@@ -70,6 +74,7 @@ export class CardOverlayController {
   };
 
   private activeCards = new Map<HTMLElement, number>();
+  private cardScopes = new Map<HTMLElement, HTMLElement>();
   private focusedCard: HTMLElement | null = null;
 
   private protonCache = new Map<number, string | null>();
@@ -348,9 +353,78 @@ export class CardOverlayController {
       this.removeOverlayFromCard(card);
     }
     this.activeCards.clear();
+    this.cardScopes.clear();
     if (this.focusedCard) {
       this.focusedCard.classList.remove("dcc-card-focused");
       this.focusedCard = null;
+    }
+  }
+
+  private restoreNativeBadgesIn(root: Element | null | undefined): void {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    const tagged = root.querySelectorAll('[data-dcc-hidden-native="1"]');
+    for (let i = 0; i < tagged.length; i += 1) {
+      tagged[i].removeAttribute("data-dcc-hidden-native");
+    }
+  }
+
+  private syncNativeBadgeVisibility(scopeEl: HTMLElement, card: HTMLElement): void {
+    if (!this.settings.hideNativeDeckBadge) {
+      this.restoreNativeBadgesIn(scopeEl);
+      return;
+    }
+
+    const nativeSelector =
+      '[class*="libraryassetimage_DeckVerified"], [class*="SteamDeckCompat"], [class*="DeckCompatBadge"], [class*="CompatCategory"], [class*="compatcategory_"], [class*="CompatIcon"], [class*="SVGIcon_SteamDeck"], [aria-label*="Steam Deck" i], [aria-label*="Deck Verified" i]';
+
+    const bySelector = scopeEl.querySelectorAll(nativeSelector);
+    for (let i = 0; i < bySelector.length; i += 1) {
+      const node = bySelector[i] as HTMLElement;
+      if (node.closest?.(".dcc-overlay")) continue;
+      if (node.querySelector?.("img")) continue;
+      node.setAttribute("data-dcc-hidden-native", "1");
+    }
+
+    const cardRect =
+      typeof card.getBoundingClientRect === "function" ? card.getBoundingClientRect() : null;
+    if (!cardRect || cardRect.width <= 0 || cardRect.height <= 0) return;
+
+    const svgs = scopeEl.querySelectorAll("svg");
+    for (let i = 0; i < svgs.length; i += 1) {
+      const svg = svgs[i];
+      if (svg.closest?.(".dcc-overlay")) continue;
+      if (svg.getAttribute("data-dcc-hidden-native") === "1") continue;
+      if (svg.closest?.('[data-dcc-hidden-native="1"]')) continue;
+
+      const sRect = svg.getBoundingClientRect();
+      if (sRect.width <= 0 || sRect.height <= 0) continue;
+      if (sRect.width > 40 || sRect.height > 40) continue;
+
+      const inBottomRightCorner =
+        sRect.right >= cardRect.right - 46 && sRect.bottom >= cardRect.bottom - 46;
+      const inBottomLeftCorner =
+        sRect.left <= cardRect.left + 46 && sRect.bottom >= cardRect.bottom - 46;
+      const inTopCorner = sRect.top <= cardRect.top + 46;
+
+      if (!inBottomRightCorner && !inBottomLeftCorner && !inTopCorner) continue;
+
+      // Also avoid hiding generic game-title/video overlays in the top corners; focus bottom corners for Verified icon
+      if (!inBottomRightCorner && !inBottomLeftCorner) continue;
+
+      let target: Element = svg;
+      const parent = svg.parentElement;
+      if (parent && parent !== card && parent !== scopeEl) {
+        const pRect = parent.getBoundingClientRect();
+        if (
+          pRect.width <= 46 &&
+          pRect.height <= 46 &&
+          !parent.querySelector("img") &&
+          !parent.querySelector(".dcc-overlay")
+        ) {
+          target = parent;
+        }
+      }
+      target.setAttribute("data-dcc-hidden-native", "1");
     }
   }
 
@@ -363,6 +437,15 @@ export class CardOverlayController {
         card.removeAttribute("data-dcc-positioned");
       }
       card.classList.remove("dcc-card-focused");
+      card.classList.remove("dcc-card-scope");
+      this.restoreNativeBadgesIn(card);
+
+      const scope = this.cardScopes.get(card);
+      if (scope) {
+        this.restoreNativeBadgesIn(scope);
+        scope.classList.remove("dcc-card-scope");
+        this.cardScopes.delete(card);
+      }
     } catch {
       // Card already detached
     }
@@ -455,6 +538,12 @@ export class CardOverlayController {
 
     for (const [card, appId] of discovered) {
       this.activeCards.set(card, appId);
+      const scopeEl = resolveCardScopeElement(card);
+      this.cardScopes.set(card, scopeEl);
+      card.classList.add("dcc-card-scope");
+      scopeEl.classList.add("dcc-card-scope");
+      this.syncNativeBadgeVisibility(scopeEl, card);
+
       const local = getLocalAppData(appId);
       this.renderCardOverlay(card, appId, local, layout);
       if (card.querySelector(":scope > .dcc-overlay")) {

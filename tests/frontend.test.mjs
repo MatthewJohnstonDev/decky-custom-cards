@@ -19,6 +19,7 @@ import {
   findCardElementFromNode,
   isLikelyCardElement,
   isNonSteamAppId,
+  resolveCardScopeElement,
 } from "../src/utils/appIdExtractor.ts";
 
 test("formatting helpers for playtime, disk size, last played, and HLTB", () => {
@@ -180,4 +181,13 @@ test("findCardElementFromNode resolves parent card container and never <img>", (
   assert.ok(match);
   assert.equal(match.element, card);
   assert.equal(match.appId, 1145360);
+
+  // Outer shelf wraps multiple cards / >580px so scope stays tight on single card
+  assert.equal(resolveCardScopeElement(card), card);
+
+  const outerCardWrapper = makeNode("DIV", { width: 190, height: 295 }, "focus_wrap");
+  outerCardWrapper.children.push(card);
+  card.parentElement = outerCardWrapper;
+  outerCardWrapper.parentElement = shelf;
+  assert.equal(resolveCardScopeElement(card), outerCardWrapper);
 });

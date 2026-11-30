@@ -63,13 +63,14 @@ DEFAULT_CARD_LAYOUT: Dict[str, str] = {
 }
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
+    "settingsVersion": 2,
     "enabled": True,
     "showOnHome": True,
     "showOnLibrary": True,
     "visibilityMode": "always",
     "badgeScale": "normal",
     "backgroundOpacity": 0.82,
-    "hideNativeDeckBadge": False,
+    "hideNativeDeckBadge": True,
     "separateHomeLayout": False,
     "libraryLayout": dict(DEFAULT_CARD_LAYOUT),
     "homeLayout": dict(DEFAULT_CARD_LAYOUT),
@@ -125,7 +126,9 @@ def validate_layout(raw: Any) -> Dict[str, str]:
 def validate_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Clamp and sanitize persisted Custom Cards settings."""
     merged = dict(DEFAULT_SETTINGS)
+    raw_version = 2
     if isinstance(raw, dict):
+        raw_version = _to_int(raw.get("settingsVersion"), 1) or 1
         merged.update(raw)
 
     visibility = str(merged.get("visibilityMode") or "always").strip()
@@ -141,14 +144,20 @@ def validate_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         opacity = 0.82
     opacity = round(max(0.55, min(0.95, opacity)), 2)
 
+    hide_native = bool(merged.get("hideNativeDeckBadge", True))
+    if isinstance(raw, dict) and raw_version < 2:
+        # One-time v1.0.x -> v1.0.2 migration so Steam's built-in Verified icon doesn't clash
+        hide_native = True
+
     return {
+        "settingsVersion": 2,
         "enabled": bool(merged.get("enabled", True)),
         "showOnHome": bool(merged.get("showOnHome", True)),
         "showOnLibrary": bool(merged.get("showOnLibrary", True)),
         "visibilityMode": visibility,
         "badgeScale": scale,
         "backgroundOpacity": opacity,
-        "hideNativeDeckBadge": bool(merged.get("hideNativeDeckBadge", False)),
+        "hideNativeDeckBadge": hide_native,
         "separateHomeLayout": bool(merged.get("separateHomeLayout", False)),
         "libraryLayout": validate_layout(merged.get("libraryLayout")),
         "homeLayout": validate_layout(merged.get("homeLayout")),

@@ -1,6 +1,6 @@
 {
   "name": "decky-custom-cards",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Decky Loader plugin that lets you customize what badges and stats appear on game cards in Steam Home and Library.",
   "type": "module",
   "main": "dist/index.js",
