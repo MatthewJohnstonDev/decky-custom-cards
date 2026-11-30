@@ -55,7 +55,11 @@ export function buildOverlayStyles(settings: PluginSettings): string {
   opacity: 0;
   transition: opacity 120ms ease;
 }
-.dcc-card-focused > .dcc-overlay {
+.dcc-card-focused > .dcc-overlay,
+.dcc-card-focused .dcc-overlay,
+.gpfocus .dcc-overlay,
+.gpfocuswithin .dcc-overlay,
+:focus-within > .dcc-overlay {
   opacity: 1;
 }
 `
@@ -66,7 +70,11 @@ export function buildOverlayStyles(settings: PluginSettings): string {
   transform: translateY(4px);
   transition: opacity 130ms ease, transform 130ms ease;
 }
-.dcc-card-focused > .dcc-overlay > .dcc-bottom-bar {
+.dcc-card-focused > .dcc-overlay > .dcc-bottom-bar,
+.dcc-card-focused .dcc-bottom-bar,
+.gpfocus .dcc-bottom-bar,
+.gpfocuswithin .dcc-bottom-bar,
+:focus-within > .dcc-overlay > .dcc-bottom-bar {
   opacity: 1;
   transform: translateY(0);
 }
@@ -78,7 +86,7 @@ export function buildOverlayStyles(settings: PluginSettings): string {
   position: absolute !important;
   inset: 0 !important;
   pointer-events: none !important;
-  z-index: 40 !important;
+  z-index: 99 !important;
   overflow: hidden !important;
   border-radius: inherit;
   font-family: "Motiva Sans", "Segoe UI", Arial, sans-serif;

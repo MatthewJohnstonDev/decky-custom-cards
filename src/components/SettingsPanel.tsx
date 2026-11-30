@@ -9,7 +9,7 @@ import {
   SliderField,
   ToggleField,
 } from "@decky/ui";
-import type { CardOverlayController } from "../cardOverlayController";
+import type { CardOverlayController, DiagnosticsSnapshot } from "../cardOverlayController";
 import type {
   BadgeScale,
   CacheStats,
@@ -123,6 +123,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
     "main"
   );
   const [settings, setSettings] = useState<PluginSettings>(() => controller.getSettings());
+  const [diag, setDiag] = useState<DiagnosticsSnapshot>(() => controller.getDiagnostics());
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -137,8 +138,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
 
   useEffect(() => {
     const unsub = controller.subscribe(setSettings);
+    const unsubDiag = controller.subscribeDiagnostics(setDiag);
     refreshCacheStats();
-    return unsub;
+    return () => {
+      unsub();
+      unsubDiag();
+    };
   }, [controller]);
 
   const handleClearCache = async () => {
@@ -417,6 +422,29 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
           <ButtonItem layout="below" onClick={() => setView("appearance")}>
             Appearance & Cache Settings
           </ButtonItem>
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            onClick={() => {
+              const snap = controller.forceRescan();
+              setDiag(snap);
+              toaster.toast({
+                title: "Custom Cards",
+                body: `Detected ${snap.cardsMatched} cards (${snap.overlaysRendered} overlays) on ${snap.surface}.`,
+              });
+            }}
+          >
+            Refresh Overlays Now
+          </ButtonItem>
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <Field
+            label="Live Status"
+            description={`${diag.spAttached ? "SP Attached" : "Waiting for Steam UI"} · Surface: ${diag.surface} · Cards: ${diag.cardsMatched} · Overlays: ${diag.overlaysRendered}`}
+          />
         </PanelSectionRow>
       </PanelSection>
     </div>

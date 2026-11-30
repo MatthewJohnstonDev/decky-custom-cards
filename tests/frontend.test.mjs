@@ -16,6 +16,8 @@ import {
 import {
   extractAppIdFromImageUrl,
   extractAppIdFromProps,
+  findCardElementFromNode,
+  isLikelyCardElement,
   isNonSteamAppId,
 } from "../src/utils/appIdExtractor.ts";
 
@@ -62,6 +64,9 @@ test("badge helpers, visibility rules, layout resolution, and route detection", 
   assert.equal(detectRouteSurface("/library/home"), "home");
   assert.equal(detectRouteSurface("/library/collection/favorites"), "library");
   assert.equal(detectRouteSurface("/library/app/413150"), "other");
+  assert.equal(detectRouteSurface("/wishlist-browser"), "other");
+  assert.equal(detectRouteSurface("/decky-sync/pull"), "other");
+  assert.equal(detectRouteSurface("/favorites"), "library");
 
   assert.equal(shouldShowSlot("corner", "always", false), true);
   assert.equal(shouldShowSlot("bar", "bar_on_focus", false), false);
@@ -117,4 +122,62 @@ test("appIdExtractor parses Steam assets, non-Steam IDs, and props", () => {
   assert.equal(extractAppIdFromProps({ overview: { appid: 620 } }), 620);
   assert.equal(isNonSteamAppId(413150), false);
   assert.equal(isNonSteamAppId(2500000000), true);
+});
+
+test("findCardElementFromNode resolves parent card container and never <img>", () => {
+  const makeNode = (tagName, rect, className = "") => {
+    const node = {
+      nodeType: 1,
+      tagName,
+      className,
+      parentElement: null,
+      children: [],
+      attrs: {},
+      getAttribute(k) {
+        return this.attrs[k] ?? null;
+      },
+      getBoundingClientRect() {
+        return rect;
+      },
+      querySelector(sel) {
+        if (sel === "img") {
+          return this.querySelectorAll("img")[0] ?? null;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel !== "img") return [];
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children) {
+            if (String(c.tagName).toLowerCase() === "img") out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  };
+
+  const shelf = makeNode("DIV", { width: 1200, height: 320 });
+  const card = makeNode("DIV", { width: 180, height: 270 }, "library_card");
+  const img = makeNode("IMG", { width: 180, height: 270 });
+  img.attrs.src =
+    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1145360/library_600x900.jpg";
+
+  card.children.push(img);
+  img.parentElement = card;
+  shelf.children.push(card);
+  card.parentElement = shelf;
+
+  assert.equal(isLikelyCardElement(img), false);
+  assert.equal(isLikelyCardElement(card), true);
+  assert.equal(isLikelyCardElement(shelf), false);
+
+  const match = findCardElementFromNode(img);
+  assert.ok(match);
+  assert.equal(match.element, card);
+  assert.equal(match.appId, 1145360);
 });

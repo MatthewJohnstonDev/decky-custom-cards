@@ -1,14 +1,54 @@
 const IMAGE_APPID_PATTERNS: RegExp[] = [
   /\/assets\/(\d+)(?:_|\/|\.|[?#]|$)/i,
   /\/customimages\/(\d+)(?:p|_|\/|\.|[?#]|$)/i,
+  /\/store_item_assets\/steam\/apps\/(\d+)(?:\/|[?#]|$)/i,
   /\/steam\/apps\/(\d+)(?:\/|[?#]|$)/i,
   /\/librarycache\/(\d+)(?:_|\/|\.|[?#]|$)/i,
   /\/appicons\/(\d+)(?:\/|\.|[?#]|$)/i,
   /(\d+)_library_(?:600x900|hero|capsule)/i,
 ];
 
+const VOID_OR_MEDIA_TAGS = new Set([
+  "img",
+  "picture",
+  "source",
+  "svg",
+  "canvas",
+  "video",
+  "audio",
+  "iframe",
+  "input",
+  "textarea",
+  "select",
+  "br",
+  "hr",
+]);
+
+const IGNORED_CONTAINER_CLASSES = [
+  "heroblur",
+  "backgroundimage",
+  "modaloverlay",
+  "fullmodaloverlay",
+];
+
 const MIN_CARD_WIDTH = 70;
 const MIN_CARD_HEIGHT = 70;
+const MAX_CARD_WIDTH = 580;
+const MAX_CARD_HEIGHT = 580;
+
+export function isNonContainerTag(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  const tag = String((el as HTMLElement).tagName || "").toLowerCase();
+  return VOID_OR_MEDIA_TAGS.has(tag);
+}
+
+function hasIgnoredClass(el: Element): boolean {
+  const cls = typeof (el as HTMLElement).className === "string"
+    ? (el as HTMLElement).className.toLowerCase()
+    : "";
+  if (!cls) return false;
+  return IGNORED_CONTAINER_CLASSES.some((token) => cls.includes(token));
+}
 
 export function isNonSteamAppId(appId: number): boolean {
   return !Number.isFinite(appId) || appId <= 0 || appId >= 2147483648;
@@ -111,30 +151,37 @@ export function isLikelyCardElement(el: Element | null | undefined): boolean {
     return false;
   }
 
-  const tag = String((el as HTMLElement).tagName || "").toLowerCase();
-  if (tag === "input" || tag === "textarea" || tag === "select") {
+  if (isNonContainerTag(el) || hasIgnoredClass(el)) {
     return false;
   }
 
   const rect = (el as HTMLElement).getBoundingClientRect();
-  const win = (el as HTMLElement).ownerDocument?.defaultView;
-  const maxCardWidth = Math.max(700, (win?.innerWidth || 1280) * 0.75);
-  const maxCardHeight = Math.max(700, (win?.innerHeight || 800) * 0.75);
   if (
     rect.width < MIN_CARD_WIDTH ||
     rect.height < MIN_CARD_HEIGHT ||
-    rect.width > maxCardWidth ||
-    rect.height > maxCardHeight
+    rect.width > MAX_CARD_WIDTH ||
+    rect.height > MAX_CARD_HEIGHT
   ) {
     return false;
   }
 
-  const hasImg =
-    tag === "img" ||
-    (typeof el.querySelector === "function" && el.querySelector("img") !== null);
+  const hasImg = typeof el.querySelector === "function" && el.querySelector("img") !== null;
   if (hasImg) return true;
 
   return extractAppIdFromElementFiber(el, 12) !== null;
+}
+
+function countDistinctImgAppIds(el: Element): number {
+  if (typeof el.querySelectorAll !== "function") return 0;
+  const imgs = el.querySelectorAll("img");
+  const ids = new Set<number>();
+  for (let i = 0; i < imgs.length && ids.size <= 2; i += 1) {
+    const img = imgs[i];
+    const src = img.getAttribute?.("src") || (img as HTMLImageElement).currentSrc || "";
+    const id = extractAppIdFromImageUrl(src);
+    if (id !== null) ids.add(id);
+  }
+  return ids.size;
 }
 
 function extractDirectDataOrImgAppId(el: Element): number | null {
@@ -154,7 +201,7 @@ function extractDirectDataOrImgAppId(el: Element): number | null {
     const imgs = el.querySelectorAll("img");
     for (let i = 0; i < imgs.length; i += 1) {
       const img = imgs[i];
-      const src = img.getAttribute("src") || img.currentSrc || "";
+      const src = img.getAttribute?.("src") || img.currentSrc || "";
       const fromSrc = extractAppIdFromImageUrl(src);
       if (fromSrc !== null) return fromSrc;
     }
@@ -200,8 +247,54 @@ export interface FoundCardMatch {
 export function findCardElementFromNode(
   node: Element | null | undefined
 ): FoundCardMatch | null {
+  if (!node) return null;
+
+  if (isNonContainerTag(node)) {
+    const imgRect =
+      typeof (node as HTMLElement).getBoundingClientRect === "function"
+        ? (node as HTMLElement).getBoundingClientRect()
+        : null;
+    const nodeAppId =
+      extractDirectDataOrImgAppId(node) ?? extractAppIdFromElementFiber(node, 14);
+
+    let fallback: FoundCardMatch | null = null;
+    let cur: Element | null = (node as HTMLElement).parentElement ?? null;
+
+    for (let i = 0; i < 7 && cur; i += 1) {
+      if (hasIgnoredClass(cur)) break;
+      const distinctCount = countDistinctImgAppIds(cur);
+      if (distinctCount > 1) {
+        // Reached a multi-card grid or shelf wrapper; stop climbing.
+        break;
+      }
+
+      if (isLikelyCardElement(cur)) {
+        const appId = nodeAppId ?? extractAppIdFromCard(cur);
+        if (appId !== null) {
+          if (!imgRect) {
+            return { element: cur as HTMLElement, appId };
+          }
+          const rect = (cur as HTMLElement).getBoundingClientRect();
+          const fitsTightly =
+            rect.width <= Math.max(imgRect.width * 1.45, imgRect.width + 64) &&
+            rect.height <= Math.max(imgRect.height * 1.65, imgRect.height + 90);
+          if (fitsTightly) {
+            return { element: cur as HTMLElement, appId };
+          }
+          if (!fallback) {
+            fallback = { element: cur as HTMLElement, appId };
+          }
+        }
+      }
+      cur = (cur as HTMLElement).parentElement ?? null;
+    }
+
+    return fallback;
+  }
+
   let cur: Element | null | undefined = node;
   for (let i = 0; i < 6 && cur; i += 1) {
+    if (countDistinctImgAppIds(cur) > 1) break;
     if (isLikelyCardElement(cur)) {
       const appId = extractAppIdFromCard(cur);
       if (appId !== null) {

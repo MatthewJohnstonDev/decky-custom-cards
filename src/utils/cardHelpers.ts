@@ -107,17 +107,31 @@ export function detectRouteSurface(pathname: string | null | undefined): RouteSu
     lower.includes("/media") ||
     lower.includes("/chat") ||
     lower.includes("/downloads") ||
-    lower.includes("/approperties")
+    lower.includes("/approperties") ||
+    lower.includes("/wishlist-browser") ||
+    lower.includes("/decky-") ||
+    lower.includes("/store") ||
+    lower.includes("/friends") ||
+    lower.includes("/notifications") ||
+    lower.includes("/search")
   ) {
     return "other";
   }
   if (lower === "/library/home" || lower === "/" || lower.endsWith("/home")) {
     return "home";
   }
-  if (lower.startsWith("/library") || lower.includes("collection") || lower.includes("library")) {
+  if (
+    lower.startsWith("/library") ||
+    lower.includes("collection") ||
+    lower.includes("library") ||
+    lower.includes("all-games") ||
+    lower.includes("favorites") ||
+    lower.includes("non-steam") ||
+    lower.includes("installed")
+  ) {
     return "library";
   }
-  return "other";
+  return "library";
 }
 
 export function resolveEffectiveLayout(

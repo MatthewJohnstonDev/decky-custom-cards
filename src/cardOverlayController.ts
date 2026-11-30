@@ -31,6 +31,17 @@ import {
 } from "./utils/steamClient";
 
 type SettingsListener = (settings: PluginSettings) => void;
+type DiagnosticsListener = (diag: DiagnosticsSnapshot) => void;
+
+export interface DiagnosticsSnapshot {
+  spAttached: boolean;
+  pathname: string;
+  surface: RouteSurface;
+  imgsScanned: number;
+  cardsMatched: number;
+  overlaysRendered: number;
+  sampleAppIds: number[];
+}
 
 export class CardOverlayController {
   private spWin: Window | null = null;
@@ -47,6 +58,16 @@ export class CardOverlayController {
     homeLayout: { ...DEFAULT_SETTINGS.homeLayout },
   };
   private listeners = new Set<SettingsListener>();
+  private diagnosticsListeners = new Set<DiagnosticsListener>();
+  private diagnostics: DiagnosticsSnapshot = {
+    spAttached: false,
+    pathname: "",
+    surface: "other",
+    imgsScanned: 0,
+    cardsMatched: 0,
+    overlaysRendered: 0,
+    sampleAppIds: [],
+  };
 
   private activeCards = new Map<HTMLElement, number>();
   private focusedCard: HTMLElement | null = null;
@@ -60,8 +81,7 @@ export class CardOverlayController {
 
   private onFocusInBound = (ev: Event) => {
     const target = ev.target as Element | null;
-    const match = findCardElementFromNode(target);
-    this.setFocusedCard(match?.element ?? null);
+    this.updateFocusedFromElement(target);
   };
 
   async start(): Promise<void> {
@@ -86,7 +106,7 @@ export class CardOverlayController {
       }
       this.syncGamepadFocus();
       this.scanVisibleCards();
-    }, 1000);
+    }, 750);
   }
 
   stop(): void {
@@ -108,11 +128,50 @@ export class CardOverlayController {
     return this.settings;
   }
 
+  getDiagnostics(): DiagnosticsSnapshot {
+    return this.diagnostics;
+  }
+
   subscribe(listener: SettingsListener): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  subscribeDiagnostics(listener: DiagnosticsListener): () => void {
+    this.diagnosticsListeners.add(listener);
+    listener(this.diagnostics);
+    return () => {
+      this.diagnosticsListeners.delete(listener);
+    };
+  }
+
+  forceRescan(): DiagnosticsSnapshot {
+    this.attachToWindow();
+    this.applyStyles();
+    this.syncGamepadFocus();
+    this.scanVisibleCards();
+    return this.diagnostics;
+  }
+
+  private notifyDiagnostics(next: DiagnosticsSnapshot): void {
+    const same =
+      this.diagnostics.spAttached === next.spAttached &&
+      this.diagnostics.pathname === next.pathname &&
+      this.diagnostics.surface === next.surface &&
+      this.diagnostics.imgsScanned === next.imgsScanned &&
+      this.diagnostics.cardsMatched === next.cardsMatched &&
+      this.diagnostics.overlaysRendered === next.overlaysRendered;
+    this.diagnostics = next;
+    if (same) return;
+    for (const listener of this.diagnosticsListeners) {
+      try {
+        listener(this.diagnostics);
+      } catch {
+        // Ignore
+      }
+    }
   }
 
   private notifyListeners(): void {
@@ -245,10 +304,24 @@ export class CardOverlayController {
     });
   }
 
+  private updateFocusedFromElement(target: Element | null): void {
+    if (!target) {
+      this.setFocusedCard(null);
+      return;
+    }
+    for (const [card] of this.activeCards) {
+      if (card === target || target.contains(card) || card.contains(target)) {
+        this.setFocusedCard(card);
+        return;
+      }
+    }
+    const match = findCardElementFromNode(target);
+    this.setFocusedCard(match?.element ?? null);
+  }
+
   private syncGamepadFocus(): void {
     const focused = getFocusedGamepadElement() ?? this.spWin?.document?.activeElement ?? null;
-    const match = findCardElementFromNode(focused);
-    this.setFocusedCard(match?.element ?? null);
+    this.updateFocusedFromElement(focused);
   }
 
   private setFocusedCard(cardEl: HTMLElement | null): void {
@@ -296,9 +369,21 @@ export class CardOverlayController {
   }
 
   private scanVisibleCards(): void {
-    if (!this.spWin?.document?.body) return;
+    if (!this.spWin?.document?.body) {
+      this.notifyDiagnostics({
+        spAttached: false,
+        pathname: "",
+        surface: "other",
+        imgsScanned: 0,
+        cardsMatched: 0,
+        overlaysRendered: 0,
+        sampleAppIds: [],
+      });
+      return;
+    }
 
-    const surface = detectRouteSurface(getCurrentPathname(this.spWin));
+    const pathname = getCurrentPathname(this.spWin);
+    const surface = detectRouteSurface(pathname);
     this.lastSurface = surface;
 
     const surfaceEnabled =
@@ -310,6 +395,15 @@ export class CardOverlayController {
       if (this.activeCards.size > 0) {
         this.clearAllOverlays();
       }
+      this.notifyDiagnostics({
+        spAttached: true,
+        pathname,
+        surface,
+        imgsScanned: 0,
+        cardsMatched: 0,
+        overlaysRendered: 0,
+        sampleAppIds: [],
+      });
       return;
     }
 
@@ -318,6 +412,7 @@ export class CardOverlayController {
     const discovered = new Map<HTMLElement, number>();
     const vw = this.spWin.innerWidth || 1280;
     const vh = this.spWin.innerHeight || 800;
+    let visibleImgs = 0;
 
     for (let i = 0; i < imgs.length; i += 1) {
       const img = imgs[i];
@@ -328,6 +423,15 @@ export class CardOverlayController {
         continue;
       }
 
+      const style = this.spWin.getComputedStyle?.(img);
+      if (
+        style &&
+        (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+      ) {
+        continue;
+      }
+
+      visibleImgs += 1;
       const match = findCardElementFromNode(img);
       if (match) {
         discovered.set(match.element, match.appId);
@@ -347,11 +451,15 @@ export class CardOverlayController {
     const missingProton: number[] = [];
     const missingHltb: Array<{ appId: number; name: string }> = [];
     const missingAch: number[] = [];
+    let overlaysRendered = 0;
 
     for (const [card, appId] of discovered) {
       this.activeCards.set(card, appId);
       const local = getLocalAppData(appId);
       this.renderCardOverlay(card, appId, local, layout);
+      if (card.querySelector(":scope > .dcc-overlay")) {
+        overlaysRendered += 1;
+      }
 
       if (!isNonSteamAppId(appId)) {
         if (
@@ -378,6 +486,16 @@ export class CardOverlayController {
         }
       }
     }
+
+    this.notifyDiagnostics({
+      spAttached: true,
+      pathname,
+      surface,
+      imgsScanned: visibleImgs,
+      cardsMatched: discovered.size,
+      overlaysRendered,
+      sampleAppIds: Array.from(discovered.values()).slice(0, 4),
+    });
 
     if (missingProton.length > 0) this.queueProtonDb(missingProton);
     if (missingHltb.length > 0) this.queueHltb(missingHltb);

@@ -36,6 +36,11 @@ function getMainWindowInstance(): any {
         );
       if (mainWin) return mainWin;
     }
+
+    const steamUIStore = (globalThis as unknown as { SteamUIStore?: any }).SteamUIStore;
+    if (steamUIStore?.GetFocusedWindowInstance) {
+      return steamUIStore.GetFocusedWindowInstance();
+    }
   } catch {
     // Ignore
   }
@@ -92,7 +97,11 @@ export function resolveSPWindow(fallbackDoc?: Document | null): Window | null {
 export function getCurrentPathname(spWin?: Window | null): string {
   try {
     const mainWinInst = getMainWindowInstance();
-    const routerPath = mainWinInst?.m_locationPathname || mainWinInst?.LocationPathName;
+    const routerPath =
+      mainWinInst?.m_locationPathname ||
+      mainWinInst?.LocationPathName ||
+      mainWinInst?.m_history?.location?.pathname ||
+      mainWinInst?.Navigator?.m_location?.pathname;
     if (typeof routerPath === "string" && routerPath.length > 0) {
       return routerPath;
     }
