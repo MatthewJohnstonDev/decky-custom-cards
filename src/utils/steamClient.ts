@@ -1,6 +1,7 @@
 import { findSP, getFocusNavController, Router } from "@decky/ui";
 import type { AchievementProgress, LocalAppData } from "../types";
 import { isNonSteamAppId } from "./appIdExtractor";
+import { extractCompatCategories } from "./cardHelpers";
 
 function getWindowStore(): any {
   try {
@@ -181,8 +182,7 @@ export function getLocalAppData(appId: number): LocalAppData | null {
 
     const sizeRaw = Number(overview.size_on_disk ?? perClient?.bytes_total ?? 0);
     const sizeOnDiskBytes = Number.isFinite(sizeRaw) && sizeRaw > 0 ? sizeRaw : 0;
-    const deckCatRaw = Number(overview.steam_deck_compat_category || 0);
-    const deckCategory = Number.isFinite(deckCatRaw) && deckCatRaw > 0 ? deckCatRaw : 0;
+    const { deckCategory, steamOsCompatCategory } = extractCompatCategories(overview);
 
     let releaseYear: number | null = null;
     const relEpoch = Number(
@@ -205,6 +205,7 @@ export function getLocalAppData(appId: number): LocalAppData | null {
       reviewPercent,
       sizeOnDiskBytes,
       deckCategory,
+      steamOsCompatCategory,
       releaseYear,
     };
   } catch {

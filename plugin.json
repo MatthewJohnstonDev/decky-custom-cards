@@ -5,7 +5,7 @@
   "api_version": 1,
   "publish": {
     "tags": ["library", "home", "cards", "badges", "hltb", "protondb", "customization"],
-    "description": "Customize what stats and badges appear on game cards in Steam Home and Library (Deck Verified, ProtonDB, Playtime, Disk Size, Reviews, Achievements, HLTB, and more).",
+    "description": "Customize what stats and badges appear on game cards in Steam Home and Library (Deck/SteamOS Verified, ProtonDB, Playtime, Disk Size, Reviews, Achievements, HLTB, and more).",
     "image": ""
   }
 }

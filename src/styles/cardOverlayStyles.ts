@@ -2,6 +2,10 @@ import type { BadgeScale, PluginSettings } from "../types";
 
 export const STYLE_ELEMENT_ID = "decky-custom-cards-styles";
 
+function escapeCssClassToken(token: string): string {
+  return token.replace(/([^A-Za-z0-9_-])/g, "\\$1");
+}
+
 const SCALE_DIMENSIONS: Record<
   BadgeScale,
   { fontSize: string; padY: string; padX: string; circle: string; icon: string; barPad: string }
@@ -32,26 +36,46 @@ const SCALE_DIMENSIONS: Record<
   },
 };
 
-export function buildOverlayStyles(settings: PluginSettings): string {
+const FALLBACK_NATIVE_COMPAT_SELECTORS = [
+  '[class*="DeckVerified"]',
+  '[class*="SteamDeckCompat"]',
+  '[class*="SteamOSCompat"]',
+  '[class*="DeckCompatBadge"]',
+  '[class*="CompatBadge"]',
+  '[class*="CompatibilityIcon"]',
+  '[class*="SVGIcon_SteamDeck"]',
+  '[aria-label*="Deck Verified" i]',
+  '[aria-label*="Deck Playable" i]',
+  '[aria-label*="SteamOS Compatible" i]',
+];
+
+export function buildOverlayStyles(
+  settings: PluginSettings,
+  resolvedNativeClasses: readonly string[] = []
+): string {
   const dims = SCALE_DIMENSIONS[settings.badgeScale] ?? SCALE_DIMENSIONS.normal;
   const opacity = Math.max(0.55, Math.min(0.95, settings.backgroundOpacity ?? 0.82));
 
-  const hideNativeCss = settings.hideNativeDeckBadge
-    ? `
+  const runtimeSelectors = resolvedNativeClasses
+    .filter((cls) => typeof cls === "string" && cls.trim().length > 0)
+    .map((cls) => `.${escapeCssClassToken(cls.trim())}`);
+
+  const allNativeSelectors = Array.from(
+    new Set([...runtimeSelectors, ...FALLBACK_NATIVE_COMPAT_SELECTORS])
+  );
+
+  const hideNativeCss =
+    settings.nativeBadgeMode === "replace"
+      ? `
 .dcc-card-scope :is(
-  [class*="libraryassetimage_DeckVerified"],
-  [class*="SteamDeckCompat"],
-  [class*="DeckCompatBadge"],
-  [class*="SVGIcon_SteamDeck"],
-  [aria-label="Deck Verified" i],
-  [aria-label="Deck Playable" i]
+  ${allNativeSelectors.join(",\n  ")}
 ):not(.dcc-deck-circle):not(img):not(:has(img, .dcc-overlay)) {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
 }
 `
-    : "";
+      : "";
 
   const visibilityCss =
     settings.visibilityMode === "focused_only"
@@ -86,12 +110,15 @@ export function buildOverlayStyles(settings: PluginSettings): string {
 `
         : "";
 
+  const barTopAlpha = Math.max(0.5, opacity - 0.14).toFixed(2);
+  const barBottomAlpha = Math.min(0.96, opacity + 0.12).toFixed(2);
+
   return `
 .dcc-overlay {
   position: absolute !important;
   inset: 0 !important;
   pointer-events: none !important;
-  z-index: 99 !important;
+  z-index: 6 !important;
   overflow: hidden !important;
   border-radius: inherit;
   font-family: "Motiva Sans", "Segoe UI", Arial, sans-serif;
@@ -110,9 +137,24 @@ export function buildOverlayStyles(settings: PluginSettings): string {
 .dcc-slot-bl { bottom: 6px; left: 6px; }
 .dcc-slot-br { bottom: 6px; right: 6px; justify-content: flex-end; }
 
+.dcc-slot-tl.dcc-slot-dodged,
+.dcc-slot-tr.dcc-slot-dodged {
+  top: 32px;
+}
+
+.dcc-slot-bl.dcc-slot-dodged,
+.dcc-slot-br.dcc-slot-dodged {
+  bottom: 32px;
+}
+
 .dcc-overlay-has-bar .dcc-slot-bl,
 .dcc-overlay-has-bar .dcc-slot-br {
   bottom: 28px;
+}
+
+.dcc-overlay-has-bar .dcc-slot-bl.dcc-slot-dodged,
+.dcc-overlay-has-bar .dcc-slot-br.dcc-slot-dodged {
+  bottom: 54px;
 }
 
 .dcc-bottom-bar {
@@ -121,13 +163,20 @@ export function buildOverlayStyles(settings: PluginSettings): string {
   right: 0;
   bottom: 0;
   padding: ${dims.barPad};
-  background: linear-gradient(180deg, rgba(10, 14, 20, ${Math.max(0.4, opacity - 0.16).toFixed(2)}) 0%, rgba(10, 14, 20, ${Math.min(0.96, opacity + 0.1).toFixed(2)}) 100%);
-  backdrop-filter: blur(6px);
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  background: linear-gradient(180deg, rgba(10, 14, 20, ${barTopAlpha}) 0%, rgba(8, 12, 18, ${barBottomAlpha}) 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+.dcc-bottom-bar.dcc-bar-dodge-bl {
+  padding-left: 30px;
+}
+
+.dcc-bottom-bar.dcc-bar-dodge-br {
+  padding-right: 30px;
 }
 
 .dcc-bar-cell {

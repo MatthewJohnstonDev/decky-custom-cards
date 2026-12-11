@@ -33,10 +33,19 @@ const IGNORED_CONTAINER_CLASSES = [
   "fullmodaloverlay",
 ];
 
+const FOCUS_WRAPPER_CLASS_TOKENS = [
+  "gpfocus",
+  "gpfocuswithin",
+  "focusable",
+  "appportrait",
+  "libraryasset",
+];
+
 const MIN_CARD_WIDTH = 70;
 const MIN_CARD_HEIGHT = 70;
 const MAX_CARD_WIDTH = 580;
 const MAX_CARD_HEIGHT = 580;
+const MAX_SCOPE_CLIMB = 4;
 
 export function isNonContainerTag(el: Element | null | undefined): boolean {
   if (!el) return false;
@@ -50,6 +59,46 @@ function hasIgnoredClass(el: Element): boolean {
     : "";
   if (!cls) return false;
   return IGNORED_CONTAINER_CLASSES.some((token) => cls.includes(token));
+}
+
+function hasDirectIgnoreAttribute(el: Element | null | undefined): boolean {
+  if (!el || typeof el.getAttribute !== "function") return false;
+  return el.getAttribute("data-dcc-ignore") === "true";
+}
+
+export function isIgnoredByAttribute(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  if (typeof el.closest === "function") {
+    try {
+      if (el.closest('[data-dcc-ignore="true"]')) return true;
+    } catch {
+      // Fallback to manual parent walk
+    }
+  }
+  let cur: Element | null | undefined = el;
+  let depth = 0;
+  while (cur && depth < 16) {
+    if (hasDirectIgnoreAttribute(cur)) return true;
+    cur = (cur as HTMLElement).parentElement ?? null;
+    depth += 1;
+  }
+  return false;
+}
+
+function isFocusCardWrapper(el: Element): boolean {
+  const cls = typeof (el as HTMLElement).className === "string"
+    ? (el as HTMLElement).className.toLowerCase()
+    : "";
+  if (cls && FOCUS_WRAPPER_CLASS_TOKENS.some((token) => cls.includes(token))) {
+    return true;
+  }
+  if (typeof el.getAttribute === "function") {
+    const tabIndex = el.getAttribute("tabindex");
+    if (tabIndex === "0" || tabIndex === "-1") {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isNonSteamAppId(appId: number): boolean {
@@ -153,7 +202,7 @@ export function isLikelyCardElement(el: Element | null | undefined): boolean {
     return false;
   }
 
-  if (isNonContainerTag(el) || hasIgnoredClass(el)) {
+  if (isNonContainerTag(el) || hasIgnoredClass(el) || hasDirectIgnoreAttribute(el)) {
     return false;
   }
 
@@ -249,7 +298,7 @@ export interface FoundCardMatch {
 export function findCardElementFromNode(
   node: Element | null | undefined
 ): FoundCardMatch | null {
-  if (!node) return null;
+  if (!node || isIgnoredByAttribute(node)) return null;
 
   if (isNonContainerTag(node)) {
     const imgRect =
@@ -263,6 +312,7 @@ export function findCardElementFromNode(
     let cur: Element | null = (node as HTMLElement).parentElement ?? null;
 
     for (let i = 0; i < 7 && cur; i += 1) {
+      if (hasDirectIgnoreAttribute(cur)) return null;
       if (hasIgnoredClass(cur)) break;
       const distinctCount = countDistinctImgAppIds(cur);
       if (distinctCount > 1) {
@@ -296,6 +346,7 @@ export function findCardElementFromNode(
 
   let cur: Element | null | undefined = node;
   for (let i = 0; i < 6 && cur; i += 1) {
+    if (hasDirectIgnoreAttribute(cur)) return null;
     if (countDistinctImgAppIds(cur) > 1) break;
     if (isLikelyCardElement(cur)) {
       const appId = extractAppIdFromCard(cur);
@@ -309,19 +360,38 @@ export function findCardElementFromNode(
 }
 
 export function resolveCardScopeElement(card: HTMLElement): HTMLElement {
+  const cardRect =
+    typeof card.getBoundingClientRect === "function" ? card.getBoundingClientRect() : null;
   let scope: HTMLElement = card;
+  let preferredFocusScope: HTMLElement | null = null;
   let parent = card.parentElement;
-  for (let i = 0; i < 2 && parent; i += 1) {
-    if (isNonContainerTag(parent) || hasIgnoredClass(parent)) break;
+
+  for (let i = 0; i < MAX_SCOPE_CLIMB && parent; i += 1) {
+    if (isNonContainerTag(parent) || hasIgnoredClass(parent) || hasDirectIgnoreAttribute(parent)) {
+      break;
+    }
     if (countDistinctImgAppIds(parent) > 1) break;
     if (typeof parent.getBoundingClientRect === "function") {
       const rect = parent.getBoundingClientRect();
       if (rect.width > MAX_CARD_WIDTH || rect.height > MAX_CARD_HEIGHT) {
         break;
       }
+      if (
+        cardRect &&
+        cardRect.width > 0 &&
+        cardRect.height > 0 &&
+        (rect.width > Math.max(cardRect.width * 1.9, cardRect.width + 140) ||
+          rect.height > Math.max(cardRect.height * 1.9, cardRect.height + 160))
+      ) {
+        break;
+      }
     }
     scope = parent;
+    if (isFocusCardWrapper(parent)) {
+      preferredFocusScope = parent;
+    }
     parent = parent.parentElement;
   }
-  return scope;
+
+  return preferredFocusScope ?? scope;
 }

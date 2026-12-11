@@ -1,7 +1,9 @@
 import type {
+  CardCorner,
   CardMetric,
   CardSlotLayout,
   HltbData,
+  HltbMetric,
   PluginSettings,
   RouteSurface,
   VisibilityMode,
@@ -56,12 +58,39 @@ export function formatRelativeLastPlayed(
   return `${years}y ago`;
 }
 
+export interface CompatBadgeInfo {
+  label: string;
+  tone: "verified" | "playable" | "unsupported";
+}
+
+export function extractCompatCategories(overview: Record<string, unknown> | null | undefined): {
+  deckCategory: number;
+  steamOsCompatCategory: number;
+} {
+  if (!overview || typeof overview !== "object") {
+    return { deckCategory: 0, steamOsCompatCategory: 0 };
+  }
+  const deckRaw = Number(overview.steam_deck_compat_category || 0);
+  const osRaw = Number(overview.steam_os_compat_category || 0);
+  return {
+    deckCategory: Number.isFinite(deckRaw) && deckRaw > 0 ? Math.floor(deckRaw) : 0,
+    steamOsCompatCategory: Number.isFinite(osRaw) && osRaw > 0 ? Math.floor(osRaw) : 0,
+  };
+}
+
 export function getDeckBadgeInfo(
-  category: number | null | undefined
-): { label: string; tone: "verified" | "playable" | "unsupported" } | null {
+  category: number | null | undefined,
+  steamOsCompatCategory?: number | null
+): CompatBadgeInfo | null {
   if (category === 3) return { label: "Deck Verified", tone: "verified" };
   if (category === 2) return { label: "Deck Playable", tone: "playable" };
+  if (steamOsCompatCategory === 2) {
+    return { label: "SteamOS Compatible", tone: "verified" };
+  }
   if (category === 1) return { label: "Unsupported", tone: "unsupported" };
+  if (steamOsCompatCategory === 1) {
+    return { label: "SteamOS Unsupported", tone: "unsupported" };
+  }
   return null;
 }
 
@@ -83,9 +112,20 @@ export function getProtonDbBadgeInfo(
   return label ? { label, tier: normalized } : null;
 }
 
-export function formatHltbShort(hltb: HltbData | null | undefined): string | null {
+export function formatHltbShort(
+  hltb: HltbData | null | undefined,
+  metric: HltbMetric = "main"
+): string | null {
   if (!hltb || hltb.status !== "ok") return null;
-  const hours = hltb.mainHours ?? hltb.mainExtraHours ?? hltb.allStylesHours;
+  let hours: number | null | undefined;
+  if (metric === "main_extra") {
+    hours = hltb.mainExtraHours ?? hltb.mainHours ?? hltb.allStylesHours;
+  } else if (metric === "completionist") {
+    hours =
+      hltb.completionistHours ?? hltb.mainExtraHours ?? hltb.mainHours ?? hltb.allStylesHours;
+  } else {
+    hours = hltb.mainHours ?? hltb.mainExtraHours ?? hltb.allStylesHours;
+  }
   if (typeof hours !== "number" || !Number.isFinite(hours) || hours <= 0) {
     return null;
   }
@@ -171,4 +211,52 @@ export function collectActiveMetrics(settings: PluginSettings): Set<CardMetric> 
     addLayout(settings.separateHomeLayout ? settings.homeLayout : settings.libraryLayout);
   }
   return active;
+}
+
+export interface RectLike {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export function classifyRectCorner(
+  cardRect: RectLike,
+  badgeRect: RectLike
+): CardCorner | null {
+  if (
+    cardRect.width <= 0 ||
+    cardRect.height <= 0 ||
+    badgeRect.width < 8 ||
+    badgeRect.height < 8 ||
+    badgeRect.width > Math.min(72, cardRect.width * 0.55) ||
+    badgeRect.height > Math.min(72, cardRect.height * 0.55)
+  ) {
+    return null;
+  }
+
+  const cx = badgeRect.left + badgeRect.width / 2;
+  const cy = badgeRect.top + badgeRect.height / 2;
+  const tol = 8;
+  if (
+    cx < cardRect.left - tol ||
+    cx > cardRect.right + tol ||
+    cy < cardRect.top - tol ||
+    cy > cardRect.bottom + tol
+  ) {
+    return null;
+  }
+
+  const nearTop = cy - cardRect.top <= cardRect.height * 0.36;
+  const nearBottom = cardRect.bottom - cy <= cardRect.height * 0.36;
+  const nearLeft = cx - cardRect.left <= cardRect.width * 0.45;
+  const nearRight = cardRect.right - cx <= cardRect.width * 0.45;
+
+  if (nearTop && nearLeft) return "topLeft";
+  if (nearTop && nearRight) return "topRight";
+  if (nearBottom && nearLeft) return "bottomLeft";
+  if (nearBottom && nearRight) return "bottomRight";
+  return null;
 }

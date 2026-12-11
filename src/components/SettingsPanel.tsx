@@ -10,13 +10,17 @@ import {
   ToggleField,
 } from "@decky/ui";
 import type { CardOverlayController, DiagnosticsSnapshot } from "../cardOverlayController";
-import type {
-  BadgeScale,
-  CacheStats,
-  CardMetric,
-  CardSlotLayout,
-  PluginSettings,
-  VisibilityMode,
+import {
+  LAYOUT_PRESETS,
+  type BadgeScale,
+  type CacheStats,
+  type CardMetric,
+  type CardSlotLayout,
+  type HltbMetric,
+  type LayoutPreset,
+  type NativeBadgeMode,
+  type PluginSettings,
+  type VisibilityMode,
 } from "../types";
 
 interface SettingsPanelProps {
@@ -25,7 +29,7 @@ interface SettingsPanelProps {
 
 const METRIC_OPTIONS: { data: CardMetric; label: string }[] = [
   { data: "none", label: "Off (Empty)" },
-  { data: "deck_verified", label: "Deck Verified Badge" },
+  { data: "deck_verified", label: "Deck / SteamOS Compat Badge" },
   { data: "protondb", label: "ProtonDB Tier" },
   { data: "playtime", label: "Playtime" },
   { data: "disk_size", label: "Installed Disk Size" },
@@ -43,6 +47,30 @@ const VISIBILITY_OPTIONS: { data: VisibilityMode; label: string }[] = [
   { data: "bar_on_focus", label: "Corners Always, Bottom Bar on Focus" },
   { data: "focused_only", label: "Focused Card Only" },
 ];
+
+const NATIVE_BADGE_OPTIONS: { data: NativeBadgeMode; label: string }[] = [
+  { data: "keep_dodge", label: "Keep Native (Auto-Dodge)" },
+  { data: "replace", label: "Replace with Custom" },
+  { data: "keep_both", label: "Keep Both (No Dodge)" },
+];
+
+const NATIVE_BADGE_DESCRIPTIONS: Record<NativeBadgeMode, string> = {
+  keep_dodge: "Leaves Steam's Deck/SteamOS badges untouched and auto-offsets conflicting slots.",
+  replace: "Hides Steam's native Deck & SteamOS badges using runtime-resolved classes.",
+  keep_both: "Shows both Steam's native badges and your custom slots with no auto-dodge.",
+};
+
+const HLTB_METRIC_OPTIONS: { data: HltbMetric; label: string }[] = [
+  { data: "main", label: "Main Story" },
+  { data: "main_extra", label: "Main + Extra" },
+  { data: "completionist", label: "Completionist" },
+];
+
+const HLTB_SAMPLE_TEXT: Record<HltbMetric, string> = {
+  main: "⏱ 18h",
+  main_extra: "⏱ 34h",
+  completionist: "⏱ 62h",
+};
 
 const SCALE_OPTIONS: { data: BadgeScale; label: string }[] = [
   { data: "compact", label: "Compact" },
@@ -74,8 +102,11 @@ const SLOT_FIELDS: { key: keyof CardSlotLayout; label: string }[] = [
   { key: "bottomBarRight", label: "Bottom Bar (Right)" },
 ];
 
-const MiniPreviewPill: React.FC<{ metric: CardMetric }> = ({ metric }) => {
-  const txt = SAMPLE_METRIC_TEXT[metric];
+const MiniPreviewPill: React.FC<{ metric: CardMetric; hltbMetric: HltbMetric }> = ({
+  metric,
+  hltbMetric,
+}) => {
+  const txt = metric === "hltb" ? HLTB_SAMPLE_TEXT[hltbMetric] : SAMPLE_METRIC_TEXT[metric];
   if (!txt) return null;
 
   if (metric === "deck_verified") {
@@ -175,12 +206,28 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
     }
   };
 
+  const applyPreset = (layoutKey: "libraryLayout" | "homeLayout", preset: LayoutPreset) => {
+    const patch: Partial<PluginSettings> = {
+      [layoutKey]: { ...preset.layout },
+    };
+    if (preset.visibilityMode) {
+      patch.visibilityMode = preset.visibilityMode;
+    }
+    if (preset.nativeBadgeMode) {
+      patch.nativeBadgeMode = preset.nativeBadgeMode;
+    }
+    controller.updateSettings(patch);
+    toaster.toast({ title: "Custom Cards", body: `Applied "${preset.name}" preset.` });
+  };
+
   if (view === "library_slots" || view === "home_slots") {
     const isHome = view === "home_slots";
     const layoutKey = isHome ? "homeLayout" : "libraryLayout";
     const layout = isHome ? settings.homeLayout : settings.libraryLayout;
     const hasBar =
       layout.bottomBarLeft !== "none" || layout.bottomBarRight !== "none";
+    const usesHltb = Object.values(layout).includes("hltb");
+    const showNativeHint = settings.nativeBadgeMode !== "replace";
 
     return (
       <div>
@@ -207,16 +254,28 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
                 }}
               >
                 <div style={{ position: "absolute", top: "6px", left: "6px" }}>
-                  <MiniPreviewPill metric={layout.topLeft} />
+                  <MiniPreviewPill metric={layout.topLeft} hltbMetric={settings.hltbMetric} />
                 </div>
                 <div style={{ position: "absolute", top: "6px", right: "6px" }}>
-                  <MiniPreviewPill metric={layout.topRight} />
+                  <MiniPreviewPill metric={layout.topRight} hltbMetric={settings.hltbMetric} />
                 </div>
                 <div style={{ position: "absolute", bottom: hasBar ? "26px" : "6px", left: "6px" }}>
-                  <MiniPreviewPill metric={layout.bottomLeft} />
+                  <MiniPreviewPill metric={layout.bottomLeft} hltbMetric={settings.hltbMetric} />
                 </div>
-                <div style={{ position: "absolute", bottom: hasBar ? "26px" : "6px", right: "6px" }}>
-                  <MiniPreviewPill metric={layout.bottomRight} />
+                <div
+                  style={{
+                    position: "absolute",
+                    bottom: hasBar
+                      ? showNativeHint && settings.nativeBadgeMode === "keep_dodge"
+                        ? "46px"
+                        : "26px"
+                      : showNativeHint && settings.nativeBadgeMode === "keep_dodge"
+                        ? "26px"
+                        : "6px",
+                    right: "6px",
+                  }}
+                >
+                  <MiniPreviewPill metric={layout.bottomRight} hltbMetric={settings.hltbMetric} />
                 </div>
                 <div
                   style={{
@@ -240,8 +299,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
                       left: 0,
                       right: 0,
                       bottom: 0,
-                      padding: "3px 5px",
-                      background: "rgba(10, 14, 20, 0.88)",
+                      padding:
+                        showNativeHint && settings.nativeBadgeMode === "keep_dodge"
+                          ? "3px 22px 3px 5px"
+                          : "3px 5px",
+                      background:
+                        "linear-gradient(180deg, rgba(10, 14, 20, 0.72) 0%, rgba(8, 12, 18, 0.94) 100%)",
                       borderTop: "1px solid rgba(255,255,255,0.12)",
                       display: "flex",
                       justifyContent: "space-between",
@@ -249,9 +312,39 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
                       gap: "4px",
                     }}
                   >
-                    <MiniPreviewPill metric={layout.bottomBarLeft} />
-                    <MiniPreviewPill metric={layout.bottomBarRight} />
+                    <MiniPreviewPill
+                      metric={layout.bottomBarLeft}
+                      hltbMetric={settings.hltbMetric}
+                    />
+                    <MiniPreviewPill
+                      metric={layout.bottomBarRight}
+                      hltbMetric={settings.hltbMetric}
+                    />
                   </div>
+                )}
+                {showNativeHint && (
+                  <span
+                    title="Steam native badge safe zone"
+                    style={{
+                      position: "absolute",
+                      right: "4px",
+                      bottom: "3px",
+                      width: "14px",
+                      height: "14px",
+                      borderRadius: "50%",
+                      backgroundColor: "rgba(89, 191, 64, 0.85)",
+                      color: "#ffffff",
+                      fontSize: "9px",
+                      fontWeight: 800,
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      border: "1px solid rgba(11, 14, 20, 0.8)",
+                      pointerEvents: "none",
+                    }}
+                  >
+                    ✓
+                  </span>
                 )}
               </div>
             </Field>
@@ -275,6 +368,35 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
                   });
                 }}
               />
+            </PanelSectionRow>
+          ))}
+
+          {usesHltb && (
+            <PanelSectionRow>
+              <DropdownItem
+                label="HLTB Display Metric"
+                layout="below"
+                childrenContainerWidth="max"
+                rgOptions={HLTB_METRIC_OPTIONS}
+                selectedOption={settings.hltbMetric}
+                onChange={(opt) =>
+                  opt?.data && controller.updateSettings({ hltbMetric: opt.data as HltbMetric })
+                }
+              />
+            </PanelSectionRow>
+          )}
+        </PanelSection>
+
+        <PanelSection title="1-Click Presets">
+          {LAYOUT_PRESETS.map((preset) => (
+            <PanelSectionRow key={preset.id}>
+              <ButtonItem
+                layout="below"
+                description={preset.description}
+                onClick={() => applyPreset(layoutKey, preset)}
+              >
+                {preset.name}
+              </ButtonItem>
             </PanelSectionRow>
           ))}
         </PanelSection>
@@ -301,6 +423,20 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
               selectedOption={settings.badgeScale}
               onChange={(opt) =>
                 opt?.data && controller.updateSettings({ badgeScale: opt.data as BadgeScale })
+              }
+            />
+          </PanelSectionRow>
+
+          <PanelSectionRow>
+            <DropdownItem
+              label="HLTB Display Metric"
+              description="Choose which HowLongToBeat estimate to display on cards."
+              layout="below"
+              childrenContainerWidth="max"
+              rgOptions={HLTB_METRIC_OPTIONS}
+              selectedOption={settings.hltbMetric}
+              onChange={(opt) =>
+                opt?.data && controller.updateSettings({ hltbMetric: opt.data as HltbMetric })
               }
             />
           </PanelSectionRow>
@@ -390,18 +526,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
         </PanelSectionRow>
 
         <PanelSectionRow>
-          <ToggleField
-            label="Hide Steam's Native Verified Badge"
-            description="Prevents overlap with Steam's built-in Deck Verified corner icon."
-            checked={settings.hideNativeDeckBadge}
-            onChange={(val) => controller.updateSettings({ hideNativeDeckBadge: val })}
+          <DropdownItem
+            label="Native Compatibility Badges"
+            description={NATIVE_BADGE_DESCRIPTIONS[settings.nativeBadgeMode]}
+            layout="below"
+            childrenContainerWidth="max"
+            rgOptions={NATIVE_BADGE_OPTIONS}
+            selectedOption={settings.nativeBadgeMode}
+            onChange={(opt) =>
+              opt?.data &&
+              controller.updateSettings({ nativeBadgeMode: opt.data as NativeBadgeMode })
+            }
           />
         </PanelSectionRow>
 
         <PanelSectionRow>
           <ButtonItem
             layout="below"
-            description="Configure Top/Bottom corners and bottom bar for cards."
+            description="Configure Top/Bottom corners, bottom bar, and 1-click presets."
             onClick={() => setView("library_slots")}
           >
             {settings.separateHomeLayout ? "Customize Library Card Slots" : "Customize Card Slots"}
@@ -451,6 +593,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ controller }) => {
           <Field
             label="Live Status"
             description={`${diag.spAttached ? "SP Attached" : "Waiting for Steam UI"} · Surface: ${diag.surface} · Cards: ${diag.cardsMatched} · Overlays: ${diag.overlaysRendered}`}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <Field
+            label="Native Badge Diagnostics"
+            description={`Resolved ${diag.nativeBadgeClassesResolved} Steam compatibility CSS ${diag.nativeBadgeClassesResolved === 1 ? "class" : "classes"} at runtime.`}
           />
         </PanelSectionRow>
       </PanelSection>

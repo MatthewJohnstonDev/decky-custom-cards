@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import difflib
 import json
 import re
@@ -24,7 +25,10 @@ HLTB_CONFIG_TTL_SECONDS = 3600                # 1 hour
 HLTB_TOKEN_TTL_SECONDS = 600                  # 10 minutes
 RATE_LIMIT_COOLDOWN_SECONDS = 120             # 2 minutes
 REQUEST_TIMEOUT_SECONDS = 10
-HLTB_SCHEMA_VERSION = 1
+HLTB_SCHEMA_VERSION = 2
+HLTB_MIN_MATCH_SCORE = 0.62
+BATCH_MAX_WORKERS = 4
+NON_STEAM_APPID_THRESHOLD = 2147483648
 
 ALLOWED_METRICS = (
     "none",
@@ -42,6 +46,8 @@ ALLOWED_METRICS = (
 )
 ALLOWED_VISIBILITY_MODES = ("always", "focused_only", "bar_on_focus")
 ALLOWED_BADGE_SCALES = ("compact", "normal", "large")
+ALLOWED_NATIVE_BADGE_MODES = ("keep_dodge", "replace", "keep_both")
+ALLOWED_HLTB_METRICS = ("main", "main_extra", "completionist")
 PROTONDB_TIERS = ("platinum", "gold", "silver", "bronze", "borked", "native")
 
 LAYOUT_KEYS = (
@@ -54,7 +60,7 @@ LAYOUT_KEYS = (
 )
 
 DEFAULT_CARD_LAYOUT: Dict[str, str] = {
-    "topLeft": "deck_verified",
+    "topLeft": "steam_reviews",
     "topRight": "protondb",
     "bottomLeft": "none",
     "bottomRight": "none",
@@ -63,14 +69,15 @@ DEFAULT_CARD_LAYOUT: Dict[str, str] = {
 }
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
-    "settingsVersion": 2,
+    "settingsVersion": 3,
     "enabled": True,
     "showOnHome": True,
     "showOnLibrary": True,
     "visibilityMode": "always",
     "badgeScale": "normal",
     "backgroundOpacity": 0.82,
-    "hideNativeDeckBadge": True,
+    "nativeBadgeMode": "keep_dodge",
+    "hltbMetric": "main",
     "separateHomeLayout": False,
     "libraryLayout": dict(DEFAULT_CARD_LAYOUT),
     "homeLayout": dict(DEFAULT_CARD_LAYOUT),
@@ -124,10 +131,11 @@ def validate_layout(raw: Any) -> Dict[str, str]:
 
 
 def validate_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Clamp and sanitize persisted Custom Cards settings."""
+    """Clamp and sanitize persisted Custom Cards settings, migrating legacy v1/v2 configs to v3."""
     merged = dict(DEFAULT_SETTINGS)
-    raw_version = 2
-    if isinstance(raw, dict):
+    raw_version = 3
+    has_raw_dict = isinstance(raw, dict)
+    if has_raw_dict:
         raw_version = _to_int(raw.get("settingsVersion"), 1) or 1
         merged.update(raw)
 
@@ -144,20 +152,32 @@ def validate_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         opacity = 0.82
     opacity = round(max(0.55, min(0.95, opacity)), 2)
 
-    hide_native = bool(merged.get("hideNativeDeckBadge", True))
-    if isinstance(raw, dict) and raw_version < 2:
-        # One-time v1.0.x -> v1.0.2 migration so Steam's built-in Verified icon doesn't clash
-        hide_native = True
+    raw_mode = str(raw.get("nativeBadgeMode") or "").strip() if has_raw_dict else ""
+    if raw_mode in ALLOWED_NATIVE_BADGE_MODES:
+        native_badge_mode = raw_mode
+    elif has_raw_dict and raw_version < 3 and "hideNativeDeckBadge" in raw:
+        # Migrate v1/v2 boolean hideNativeDeckBadge -> v3 3-way mode
+        native_badge_mode = "replace" if bool(raw.get("hideNativeDeckBadge")) else "keep_dodge"
+    else:
+        candidate_mode = str(merged.get("nativeBadgeMode") or "keep_dodge").strip()
+        native_badge_mode = (
+            candidate_mode if candidate_mode in ALLOWED_NATIVE_BADGE_MODES else "keep_dodge"
+        )
+
+    hltb_metric = str(merged.get("hltbMetric") or "main").strip()
+    if hltb_metric not in ALLOWED_HLTB_METRICS:
+        hltb_metric = "main"
 
     return {
-        "settingsVersion": 2,
+        "settingsVersion": 3,
         "enabled": bool(merged.get("enabled", True)),
         "showOnHome": bool(merged.get("showOnHome", True)),
         "showOnLibrary": bool(merged.get("showOnLibrary", True)),
         "visibilityMode": visibility,
         "badgeScale": scale,
         "backgroundOpacity": opacity,
-        "hideNativeDeckBadge": hide_native,
+        "nativeBadgeMode": native_badge_mode,
+        "hltbMetric": hltb_metric,
         "separateHomeLayout": bool(merged.get("separateHomeLayout", False)),
         "libraryLayout": validate_layout(merged.get("libraryLayout")),
         "homeLayout": validate_layout(merged.get("homeLayout")),
@@ -184,10 +204,11 @@ def normalize_game_title(name: Optional[str]) -> str:
 def select_best_hltb_match(
     results: Any, app_id: int, target_title: str
 ) -> Optional[Dict[str, Any]]:
-    """Choose the best HLTB result by Steam AppID match first, then title similarity."""
+    """Choose the best HLTB result by Steam AppID match first, then title similarity (>= 0.62)."""
     if not isinstance(results, list) or not results:
         return None
 
+    is_steam_id = 0 < app_id < NON_STEAM_APPID_THRESHOLD
     target_norm = normalize_game_title(target_title)
     best_item: Optional[Dict[str, Any]] = None
     best_score = -1.0
@@ -196,40 +217,42 @@ def select_best_hltb_match(
         if not isinstance(item, dict):
             continue
         item_steam_id = _to_int(item.get("profile_steam"))
-        if app_id > 0 and item_steam_id == app_id:
+        if is_steam_id and item_steam_id == app_id:
             return item
 
         name_norm = normalize_game_title(item.get("game_name"))
-        if not name_norm:
+        if not name_norm or not target_norm:
             continue
-        if target_norm and name_norm == target_norm:
+        if name_norm == target_norm:
             score = 1.0
-        elif target_norm:
-            score = difflib.SequenceMatcher(None, target_norm, name_norm).ratio()
         else:
-            score = 0.0
+            score = difflib.SequenceMatcher(None, target_norm, name_norm).ratio()
 
         if score > best_score:
             best_score = score
             best_item = item
 
-    if best_item is not None and (best_score >= 0.55 or not target_norm):
+    if best_item is not None and best_score >= HLTB_MIN_MATCH_SCORE:
         return best_item
-    return results[0] if isinstance(results[0], dict) else None
+    return None
+
+
+def _empty_hltb_payload(status: str = "not_found") -> Dict[str, Any]:
+    return {
+        "status": status,
+        "gameName": None,
+        "mainHours": None,
+        "mainExtraHours": None,
+        "completionistHours": None,
+        "allStylesHours": None,
+        "cached": False,
+    }
 
 
 def parse_hltb_entry(entry: Any) -> Dict[str, Any]:
     """Convert raw HLTB search entry (seconds) into hours payload."""
     if not isinstance(entry, dict):
-        return {
-            "status": "not_found",
-            "gameName": None,
-            "mainHours": None,
-            "mainExtraHours": None,
-            "completionistHours": None,
-            "allStylesHours": None,
-            "cached": False,
-        }
+        return _empty_hltb_payload("not_found")
 
     def _sec_to_hours(key: str) -> Optional[float]:
         val = _to_float(entry.get(key), 0.0)
@@ -237,13 +260,26 @@ def parse_hltb_entry(entry: Any) -> Dict[str, Any]:
             return None
         return round(val / 3600.0, 1)
 
+    main_hours = _sec_to_hours("comp_main")
+    main_extra_hours = _sec_to_hours("comp_plus")
+    completionist_hours = _sec_to_hours("comp_100")
+    all_styles_hours = _sec_to_hours("comp_all")
+
+    if (
+        main_hours is None
+        and main_extra_hours is None
+        and completionist_hours is None
+        and all_styles_hours is None
+    ):
+        return _empty_hltb_payload("not_found")
+
     return {
         "status": "ok",
         "gameName": str(entry.get("game_name") or "").strip() or None,
-        "mainHours": _sec_to_hours("comp_main"),
-        "mainExtraHours": _sec_to_hours("comp_plus"),
-        "completionistHours": _sec_to_hours("comp_100"),
-        "allStylesHours": _sec_to_hours("comp_all"),
+        "mainHours": main_hours,
+        "mainExtraHours": main_extra_hours,
+        "completionistHours": completionist_hours,
+        "allStylesHours": all_styles_hours,
         "cached": False,
     }
 
@@ -263,6 +299,7 @@ class Plugin:
     def __init__(self) -> None:
         self._settings_lock = threading.Lock()
         self._db_lock = threading.Lock()
+        self._hltb_auth_lock = threading.Lock()
         self._db_conn: Optional[sqlite3.Connection] = None
         self._ssl_ctx = _build_ssl_context()
         self._hltb_config: Optional[Tuple[str, Optional[str], float]] = None
@@ -427,12 +464,32 @@ class Plugin:
             )
             self._db_conn.commit()
 
+    def _fetch_single_protondb(self, aid: int) -> Tuple[int, bool, Optional[str]]:
+        if time.time() < self._proton_rate_limit_until:
+            return aid, False, None
+        url = f"https://www.protondb.com/api/v1/reports/summaries/{aid}.json"
+        try:
+            raw = self._http_get_json(url, headers={"Referer": "https://www.protondb.com/"})
+            tier = parse_protondb_tier(raw)
+            self._write_protondb_cache(aid, tier)
+            return aid, True, tier
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                self._write_protondb_cache(aid, None)
+                return aid, True, None
+            if exc.code == 429:
+                self._proton_rate_limit_until = time.time() + RATE_LIMIT_COOLDOWN_SECONDS
+            return aid, False, None
+        except Exception as exc:
+            decky.logger.info(f"ProtonDB lookup failed for {aid}: {exc}")
+            return aid, False, None
+
     def _fetch_protondb_batch_sync(self, app_ids: List[int]) -> Dict[str, Optional[str]]:
         clean_ids: List[int] = []
         seen = set()
         for raw_id in app_ids[:16]:
             aid = _to_int(raw_id)
-            if aid and aid > 0 and aid < 2147483648 and aid not in seen:
+            if aid and 0 < aid < NON_STEAM_APPID_THRESHOLD and aid not in seen:
                 seen.add(aid)
                 clean_ids.append(aid)
         if not clean_ids:
@@ -440,31 +497,24 @@ class Plugin:
 
         cached = self._read_protondb_cache_batch(clean_ids)
         out: Dict[str, Optional[str]] = {}
-        live_count = 0
+        uncached: List[int] = []
 
         for aid in clean_ids:
             if aid in cached:
                 out[str(aid)] = cached[aid]
-                continue
-            if time.time() < self._proton_rate_limit_until:
-                continue
-            if live_count > 0:
-                time.sleep(0.1)
-            live_count += 1
-            url = f"https://www.protondb.com/api/v1/reports/summaries/{aid}.json"
-            try:
-                raw = self._http_get_json(url, headers={"Referer": "https://www.protondb.com/"})
-                tier = parse_protondb_tier(raw)
-                self._write_protondb_cache(aid, tier)
-                out[str(aid)] = tier
-            except urllib.error.HTTPError as exc:
-                if exc.code == 404:
-                    self._write_protondb_cache(aid, None)
-                    out[str(aid)] = None
-                elif exc.code == 429:
-                    self._proton_rate_limit_until = time.time() + RATE_LIMIT_COOLDOWN_SECONDS
-            except Exception as exc:
-                decky.logger.info(f"ProtonDB lookup failed for {aid}: {exc}")
+            else:
+                uncached.append(aid)
+
+        if not uncached or time.time() < self._proton_rate_limit_until:
+            return out
+
+        workers = min(BATCH_MAX_WORKERS, len(uncached))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(self._fetch_single_protondb, aid) for aid in uncached]
+            for fut in concurrent.futures.as_completed(futures):
+                aid, ok, tier = fut.result()
+                if ok:
+                    out[str(aid)] = tier
 
         return out
 
@@ -473,7 +523,7 @@ class Plugin:
     # ------------------------------------------------------------------
 
     def _read_hltb_cache_batch(
-        self, app_ids: List[int]
+        self, app_ids: List[int], expected_names: Optional[Dict[int, str]] = None
     ) -> Dict[int, Tuple[Dict[str, Any], bool]]:
         if not app_ids:
             return {}
@@ -484,12 +534,21 @@ class Plugin:
                 return found
             placeholders = ",".join("?" for _ in app_ids)
             rows = self._db_conn.execute(
-                f"SELECT app_id, payload, fetched_at, schema_version FROM hltb_cache "
+                f"SELECT app_id, game_name, payload, fetched_at, schema_version FROM hltb_cache "
                 f"WHERE app_id IN ({placeholders})",
                 app_ids,
             ).fetchall()
-            for aid, payload_str, fetched_at, schema_ver in rows:
+            for aid, cached_name, payload_str, fetched_at, schema_ver in rows:
                 if int(schema_ver or 0) != HLTB_SCHEMA_VERSION:
+                    continue
+                int_aid = int(aid)
+                if (
+                    expected_names
+                    and int_aid >= NON_STEAM_APPID_THRESHOLD
+                    and int_aid in expected_names
+                    and normalize_game_title(cached_name)
+                    != normalize_game_title(expected_names[int_aid])
+                ):
                     continue
                 try:
                     parsed = json.loads(payload_str)
@@ -502,7 +561,7 @@ class Plugin:
                     else HLTB_ERROR_TTL_SECONDS
                 )
                 is_fresh = (now - float(fetched_at)) <= ttl
-                found[int(aid)] = (parsed, is_fresh)
+                found[int_aid] = (parsed, is_fresh)
         return found
 
     def _write_hltb_cache(self, app_id: int, game_name: str, payload: Dict[str, Any]) -> None:
@@ -529,76 +588,83 @@ class Plugin:
             self._db_conn.commit()
 
     def _discover_hltb_config_sync(self, force_refresh: bool = False) -> Tuple[str, Optional[str]]:
-        if not force_refresh and self._hltb_config is not None:
-            search_url, init_url, fetched_at = self._hltb_config
-            if (time.time() - fetched_at) < HLTB_CONFIG_TTL_SECONDS:
-                return search_url, init_url
+        with self._hltb_auth_lock:
+            if not force_refresh and self._hltb_config is not None:
+                search_url, init_url, fetched_at = self._hltb_config
+                if (time.time() - fetched_at) < HLTB_CONFIG_TTL_SECONDS:
+                    return search_url, init_url
 
-        discovered_search: Optional[str] = None
-        discovered_init: Optional[str] = None
+            discovered_search: Optional[str] = None
+            discovered_init: Optional[str] = None
 
-        try:
-            homepage = self._http_get_text("https://howlongtobeat.com/")
-            scripts = NEXT_SCRIPT_RE.findall(homepage)
-            prioritized = sorted(
-                scripts,
-                key=lambda s: (0 if "_app" in s else 1, scripts.index(s)),
-            )
-            for script_path in prioritized[:10]:
-                script_url = (
-                    script_path
-                    if script_path.startswith("http")
-                    else f"https://howlongtobeat.com{script_path}"
+            try:
+                homepage = self._http_get_text("https://howlongtobeat.com/")
+                scripts = NEXT_SCRIPT_RE.findall(homepage)
+                prioritized = sorted(
+                    scripts,
+                    key=lambda s: (0 if "_app" in s else 1, scripts.index(s)),
                 )
-                try:
-                    js = self._http_get_text(script_url)
-                except Exception:
-                    continue
-                if not discovered_search:
-                    m_search = HLTB_API_RE.search(js)
-                    if m_search:
-                        discovered_search = f"https://howlongtobeat.com{m_search.group(1)}"
-                if not discovered_init:
-                    m_init = HLTB_INIT_RE.search(js)
-                    if m_init:
-                        discovered_init = f"https://howlongtobeat.com{m_init.group(1)}"
-                if discovered_search and discovered_init:
-                    break
-        except Exception as exc:
-            decky.logger.info(f"HLTB config discovery fallback to default: {exc}")
+                for script_path in prioritized[:10]:
+                    script_url = (
+                        script_path
+                        if script_path.startswith("http")
+                        else f"https://howlongtobeat.com{script_path}"
+                    )
+                    try:
+                        js = self._http_get_text(script_url)
+                    except Exception:
+                        continue
+                    if not discovered_search:
+                        m_search = HLTB_API_RE.search(js)
+                        if m_search:
+                            discovered_search = f"https://howlongtobeat.com{m_search.group(1)}"
+                    if not discovered_init:
+                        m_init = HLTB_INIT_RE.search(js)
+                        if m_init:
+                            discovered_init = f"https://howlongtobeat.com{m_init.group(1)}"
+                    if discovered_search and discovered_init:
+                        break
+            except Exception as exc:
+                decky.logger.info(f"HLTB config discovery fallback to default: {exc}")
 
-        if not discovered_search:
-            discovered_search = "https://howlongtobeat.com/api/search"
-        if not discovered_init and discovered_search.startswith("https://howlongtobeat.com/api/"):
-            discovered_init = f"{discovered_search.rstrip('/')}/init"
+            if not discovered_search:
+                discovered_search = "https://howlongtobeat.com/api/search"
+            if not discovered_init and discovered_search.startswith("https://howlongtobeat.com/api/"):
+                discovered_init = f"{discovered_search.rstrip('/')}/init"
 
-        self._hltb_config = (discovered_search, discovered_init, time.time())
-        return discovered_search, discovered_init
+            self._hltb_config = (discovered_search, discovered_init, time.time())
+            return discovered_search, discovered_init
 
     def _fetch_hltb_token_sync(
         self, init_url: Optional[str], force_refresh: bool = False
     ) -> Tuple[str, Optional[str], Optional[Any]]:
         if not init_url:
             return "", None, None
-        if not force_refresh and self._hltb_token is not None:
-            tok, hp_key, hp_val, fetched_at = self._hltb_token
-            if (time.time() - fetched_at) < HLTB_TOKEN_TTL_SECONDS:
-                return tok, hp_key, hp_val
-        try:
-            sep = "&" if "?" in init_url else "?"
-            raw = self._http_get_json(
-                f"{init_url}{sep}t={int(time.time() * 1000)}",
-                headers={"Referer": "https://howlongtobeat.com/"},
-            )
-            if isinstance(raw, dict):
-                tok = str(raw.get("token") or "")
-                hp_key = raw.get("hpKey")
-                hp_val = raw.get("hpVal")
-                self._hltb_token = (tok, str(hp_key) if hp_key else None, hp_val, time.time())
-                return tok, str(hp_key) if hp_key else None, hp_val
-        except Exception:
-            pass
-        return "", None, None
+        with self._hltb_auth_lock:
+            if not force_refresh and self._hltb_token is not None:
+                tok, hp_key, hp_val, fetched_at = self._hltb_token
+                if (time.time() - fetched_at) < HLTB_TOKEN_TTL_SECONDS:
+                    return tok, hp_key, hp_val
+            try:
+                sep = "&" if "?" in init_url else "?"
+                raw = self._http_get_json(
+                    f"{init_url}{sep}t={int(time.time() * 1000)}",
+                    headers={"Referer": "https://howlongtobeat.com/"},
+                )
+                if isinstance(raw, dict):
+                    tok = str(raw.get("token") or "")
+                    hp_key = raw.get("hpKey")
+                    hp_val = raw.get("hpVal")
+                    self._hltb_token = (
+                        tok,
+                        str(hp_key) if hp_key else None,
+                        hp_val,
+                        time.time(),
+                    )
+                    return tok, str(hp_key) if hp_key else None, hp_val
+            except Exception:
+                pass
+            return "", None, None
 
     def _query_hltb_sync(self, app_id: int, game_name: str) -> Dict[str, Any]:
         if time.time() < self._hltb_rate_limit_until:
@@ -657,14 +723,35 @@ class Plugin:
                 return parse_hltb_entry(best)
             except urllib.error.HTTPError as exc:
                 if exc.code in (403, 404) and attempt == 0:
-                    self._hltb_config = None
-                    self._hltb_token = None
+                    with self._hltb_auth_lock:
+                        self._hltb_config = None
+                        self._hltb_token = None
                     continue
                 if exc.code == 429:
                     self._hltb_rate_limit_until = time.time() + RATE_LIMIT_COOLDOWN_SECONDS
                 raise
 
         return parse_hltb_entry(None)
+
+    def _fetch_single_hltb(
+        self,
+        aid: int,
+        name: str,
+        stale_entry: Optional[Dict[str, Any]],
+    ) -> Tuple[int, Optional[Dict[str, Any]]]:
+        if time.time() < self._hltb_rate_limit_until:
+            return aid, stale_entry
+        try:
+            parsed = self._query_hltb_sync(aid, name)
+            self._write_hltb_cache(aid, name, parsed)
+            return aid, parsed
+        except Exception as exc:
+            decky.logger.info(f"HLTB lookup failed for '{name}': {exc}")
+            if stale_entry is not None:
+                return aid, stale_entry
+            err_entry = _empty_hltb_payload("error")
+            self._write_hltb_cache(aid, name, err_entry)
+            return aid, err_entry
 
     def _fetch_hltb_batch_sync(self, games: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         clean_games: List[Tuple[int, str]] = []
@@ -674,45 +761,44 @@ class Plugin:
                 continue
             aid = _to_int(raw.get("appId"))
             name = str(raw.get("name") or "").strip()
-            if aid and aid > 0 and aid < 2147483648 and name and aid not in seen:
+            if aid and aid > 0 and name and name != f"App {aid}" and aid not in seen:
                 seen.add(aid)
                 clean_games.append((aid, name))
 
         if not clean_games:
             return {}
 
-        cached = self._read_hltb_cache_batch([aid for aid, _ in clean_games])
+        expected_names = {aid: name for aid, name in clean_games}
+        cached = self._read_hltb_cache_batch(list(expected_names.keys()), expected_names)
         out: Dict[str, Dict[str, Any]] = {}
-        live_count = 0
+        uncached: List[Tuple[int, str, Optional[Dict[str, Any]]]] = []
 
         for aid, name in clean_games:
             c_entry = cached.get(aid)
             if c_entry is not None and c_entry[1]:
                 out[str(aid)] = c_entry[0]
-                continue
-            if live_count > 0:
-                time.sleep(0.2)
-            live_count += 1
-            try:
-                parsed = self._query_hltb_sync(aid, name)
-                self._write_hltb_cache(aid, name, parsed)
-                out[str(aid)] = parsed
-            except Exception as exc:
-                decky.logger.info(f"HLTB lookup failed for '{name}': {exc}")
-                if c_entry is not None:
-                    out[str(aid)] = c_entry[0]
-                else:
-                    err_entry = {
-                        "status": "error",
-                        "gameName": None,
-                        "mainHours": None,
-                        "mainExtraHours": None,
-                        "completionistHours": None,
-                        "allStylesHours": None,
-                        "cached": False,
-                    }
-                    self._write_hltb_cache(aid, name, err_entry)
-                    out[str(aid)] = err_entry
+            else:
+                uncached.append((aid, name, c_entry[0] if c_entry is not None else None))
+
+        if not uncached:
+            return out
+
+        if time.time() < self._hltb_rate_limit_until:
+            for aid, _, stale in uncached:
+                if stale is not None:
+                    out[str(aid)] = stale
+            return out
+
+        workers = min(BATCH_MAX_WORKERS, len(uncached))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(self._fetch_single_hltb, aid, name, stale)
+                for aid, name, stale in uncached
+            ]
+            for fut in concurrent.futures.as_completed(futures):
+                aid, payload = fut.result()
+                if payload is not None:
+                    out[str(aid)] = payload
 
         return out
 

@@ -2,6 +2,7 @@ import { call } from "@decky/api";
 import {
   DEFAULT_SETTINGS,
   type AchievementProgress,
+  type CardCorner,
   type CardMetric,
   type CardSlotLayout,
   type HltbData,
@@ -16,6 +17,7 @@ import {
   resolveCardScopeElement,
 } from "./utils/appIdExtractor";
 import {
+  classifyRectCorner,
   detectRouteSurface,
   formatDiskSize,
   formatHltbShort,
@@ -25,6 +27,10 @@ import {
   getProtonDbBadgeInfo,
   resolveEffectiveLayout,
 } from "./utils/cardHelpers";
+import {
+  escapeCssClassToken,
+  resolveSteamCompatClasses,
+} from "./utils/steamClassResolver";
 import {
   getCurrentPathname,
   getFocusedGamepadElement,
@@ -39,9 +45,27 @@ const RETRY_MS = 120_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
+const FALLBACK_COMPAT_BADGE_SELECTOR = [
+  '[class*="DeckVerified"]',
+  '[class*="SteamDeckCompat"]',
+  '[class*="SteamOSCompat"]',
+  '[class*="DeckCompatBadge"]',
+  '[class*="CompatBadge"]',
+  '[class*="CompatibilityIcon"]',
+  '[class*="SVGIcon_SteamDeck"]',
+  '[aria-label*="Deck Verified" i]',
+  '[aria-label*="Deck Playable" i]',
+  '[aria-label*="SteamOS Compatible" i]',
+].join(", ");
+
 interface CacheEntry<T> {
   value: T;
   expiresAt: number;
+}
+
+interface NativeBadgeDetection {
+  occupiedCorners: Set<CardCorner>;
+  hasNativeCompatBadge: boolean;
 }
 
 type SettingsListener = (settings: PluginSettings) => void;
@@ -55,6 +79,7 @@ export interface DiagnosticsSnapshot {
   cardsMatched: number;
   overlaysRendered: number;
   sampleAppIds: number[];
+  nativeBadgeClassesResolved: number;
 }
 
 export class CardOverlayController {
@@ -72,6 +97,9 @@ export class CardOverlayController {
   private running = false;
   private lastSurface: RouteSurface = "other";
 
+  private resolvedCompatClasses: string[] = [];
+  private resolvedCompatSelector = FALLBACK_COMPAT_BADGE_SELECTOR;
+
   private settings: PluginSettings = {
     ...DEFAULT_SETTINGS,
     libraryLayout: { ...DEFAULT_SETTINGS.libraryLayout },
@@ -87,6 +115,7 @@ export class CardOverlayController {
     cardsMatched: 0,
     overlaysRendered: 0,
     sampleAppIds: [],
+    nativeBadgeClassesResolved: 0,
   };
 
   private activeCards = new Map<HTMLElement, number>();
@@ -116,6 +145,8 @@ export class CardOverlayController {
     this.running = true;
     const lifecycle = ++this.lifecycle;
 
+    this.refreshResolvedSteamClasses();
+
     const initialSettings = this.settings;
     try {
       const loaded = await call<[], PluginSettings>("get_settings");
@@ -130,6 +161,9 @@ export class CardOverlayController {
     if (lifecycle !== this.lifecycle) return;
     this.attachToWindow();
     this.sweepIntervalId = window.setInterval(() => {
+      if (this.resolvedCompatClasses.length === 0) {
+        this.refreshResolvedSteamClasses();
+      }
       this.attachToWindow();
       this.scanVisibleCards();
     }, SCAN_INTERVAL_MS);
@@ -185,10 +219,31 @@ export class CardOverlayController {
   }
 
   forceRescan(): DiagnosticsSnapshot {
+    this.refreshResolvedSteamClasses(true);
     this.attachToWindow();
     this.applyStyles();
     this.scanVisibleCards(true);
     return this.diagnostics;
+  }
+
+  private refreshResolvedSteamClasses(force = false): void {
+    try {
+      const resolved = resolveSteamCompatClasses(force);
+      const prevCount = this.resolvedCompatClasses.length;
+      this.resolvedCompatClasses = resolved.compatBadgeClasses;
+      const runtimePart = this.resolvedCompatClasses.map(
+        (cls) => `.${escapeCssClassToken(cls)}`
+      );
+      this.resolvedCompatSelector =
+        runtimePart.length > 0
+          ? `${runtimePart.join(", ")}, ${FALLBACK_COMPAT_BADGE_SELECTOR}`
+          : FALLBACK_COMPAT_BADGE_SELECTOR;
+      if (this.resolvedCompatClasses.length !== prevCount && this.spWin) {
+        this.applyStyles();
+      }
+    } catch {
+      // Keep fallback selectors
+    }
   }
 
   private notifyDiagnostics(next: DiagnosticsSnapshot): void {
@@ -199,6 +254,7 @@ export class CardOverlayController {
       this.diagnostics.imgsScanned === next.imgsScanned &&
       this.diagnostics.cardsMatched === next.cardsMatched &&
       this.diagnostics.overlaysRendered === next.overlaysRendered &&
+      this.diagnostics.nativeBadgeClassesResolved === next.nativeBadgeClassesResolved &&
       this.diagnostics.sampleAppIds.length === next.sampleAppIds.length &&
       this.diagnostics.sampleAppIds.every((id, index) => id === next.sampleAppIds[index]);
     this.diagnostics = next;
@@ -292,6 +348,9 @@ export class CardOverlayController {
     this.styleEl?.remove();
     this.styleEl = null;
     this.spWin = win;
+    if (this.resolvedCompatClasses.length === 0) {
+      this.refreshResolvedSteamClasses();
+    }
     this.applyStyles();
 
     const doc = win.document;
@@ -341,7 +400,7 @@ export class CardOverlayController {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ["src", "srcset", "data-appid", "data-app-id"],
+      attributeFilter: ["src", "srcset", "data-appid", "data-app-id", "data-dcc-ignore"],
     });
     this.observer = observer;
 
@@ -395,7 +454,7 @@ export class CardOverlayController {
       style.id = STYLE_ELEMENT_ID;
       doc.head.appendChild(style);
     }
-    const css = buildOverlayStyles(this.settings);
+    const css = buildOverlayStyles(this.settings, this.resolvedCompatClasses);
     if (style.textContent !== css) style.textContent = css;
     this.styleEl = style;
   }
@@ -497,6 +556,79 @@ export class CardOverlayController {
     }
   }
 
+  private isElementVisible(el: Element): boolean {
+    const style = this.spWin?.getComputedStyle?.(el);
+    if (style) {
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        Number.parseFloat(style.opacity || "1") <= 0.05
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private detectNativeBadgesOnCard(
+    card: HTMLElement,
+    scopeEl: HTMLElement
+  ): NativeBadgeDetection {
+    const occupiedCorners = new Set<CardCorner>();
+    let hasNativeCompatBadge = false;
+
+    if (this.settings.nativeBadgeMode !== "keep_dodge") {
+      return { occupiedCorners, hasNativeCompatBadge };
+    }
+
+    if (typeof card.getBoundingClientRect !== "function") {
+      return { occupiedCorners, hasNativeCompatBadge };
+    }
+    const cardRect = card.getBoundingClientRect();
+    if (cardRect.width <= 0 || cardRect.height <= 0) {
+      return { occupiedCorners, hasNativeCompatBadge };
+    }
+
+    const inspectCandidate = (el: Element, isCompatCandidate: boolean) => {
+      if (el === card || el === scopeEl) return;
+      if (el.closest?.(".dcc-overlay")) return;
+      if (String(el.tagName || "").toLowerCase() === "img") return;
+      if (typeof el.querySelector === "function" && el.querySelector("img, .dcc-overlay")) {
+        return;
+      }
+      if (!this.isElementVisible(el)) return;
+      if (typeof (el as HTMLElement).getBoundingClientRect !== "function") return;
+      const rect = (el as HTMLElement).getBoundingClientRect();
+      const corner = classifyRectCorner(cardRect, rect);
+      if (corner) {
+        occupiedCorners.add(corner);
+        if (isCompatCandidate) {
+          hasNativeCompatBadge = true;
+        }
+      }
+    };
+
+    try {
+      const compatMatches = scopeEl.querySelectorAll(this.resolvedCompatSelector);
+      for (let i = 0; i < compatMatches.length; i += 1) {
+        inspectCandidate(compatMatches[i], true);
+      }
+    } catch {
+      // Ignore invalid selector fallback
+    }
+
+    try {
+      const svgs = scopeEl.querySelectorAll("svg");
+      for (let i = 0; i < svgs.length; i += 1) {
+        inspectCandidate(svgs[i], false);
+      }
+    } catch {
+      // Ignore
+    }
+
+    return { occupiedCorners, hasNativeCompatBadge };
+  }
+
   private scanVisibleCards(force = false): void {
     this.cancelScheduledScan();
     if (!this.spWin?.document?.body) {
@@ -508,6 +640,7 @@ export class CardOverlayController {
         cardsMatched: 0,
         overlaysRendered: 0,
         sampleAppIds: [],
+        nativeBadgeClassesResolved: this.resolvedCompatClasses.length,
       });
       return;
     }
@@ -533,6 +666,7 @@ export class CardOverlayController {
         cardsMatched: 0,
         overlaysRendered: 0,
         sampleAppIds: [],
+        nativeBadgeClassesResolved: this.resolvedCompatClasses.length,
       });
       return;
     }
@@ -569,8 +703,11 @@ export class CardOverlayController {
       }
     }
 
+    const needsScope =
+      this.settings.nativeBadgeMode !== "keep_both" ||
+      this.settings.visibilityMode !== "always";
     const scopes = new Map<HTMLElement, HTMLElement>();
-    if (this.settings.hideNativeDeckBadge || this.settings.visibilityMode !== "always") {
+    if (needsScope) {
       for (const [card] of discovered) scopes.set(card, resolveCardScopeElement(card));
     }
 
@@ -599,16 +736,29 @@ export class CardOverlayController {
         previousScope?.classList.remove("dcc-card-scope");
         this.cardScopes.set(card, scopeEl);
       }
-      if (this.settings.hideNativeDeckBadge) scopeEl.classList.add("dcc-card-scope");
+      if (this.settings.nativeBadgeMode === "replace") scopeEl.classList.add("dcc-card-scope");
       else scopeEl.classList.remove("dcc-card-scope");
 
       if (!localById.has(appId)) localById.set(appId, getLocalAppData(appId));
       const local = localById.get(appId) ?? null;
-      this.renderCardOverlay(card, appId, local, layout);
+      const nativeDetection = this.detectNativeBadgesOnCard(card, scopeEl);
+      this.renderCardOverlay(card, appId, local, layout, nativeDetection);
       if (this.renderStates.get(card)?.overlay) {
         overlaysRendered += 1;
       }
 
+      // HLTB works for both Steam and Non-Steam games as long as we have a real display name
+      if (
+        activeMetrics.has("hltb") &&
+        local?.displayName &&
+        local.displayName !== `App ${appId}` &&
+        !this.hltbInflight &&
+        (this.hltbCache.get(appId)?.expiresAt ?? 0) <= now
+      ) {
+        missingHltb.set(appId, local.displayName);
+      }
+
+      // ProtonDB and Achievements apply only to Steam AppIDs
       if (!isNonSteamAppId(appId)) {
         if (
           activeMetrics.has("protondb") &&
@@ -616,14 +766,6 @@ export class CardOverlayController {
           (this.protonCache.get(appId)?.expiresAt ?? 0) <= now
         ) {
           missingProton.add(appId);
-        }
-        if (
-          activeMetrics.has("hltb") &&
-          local?.displayName &&
-          !this.hltbInflight &&
-          (this.hltbCache.get(appId)?.expiresAt ?? 0) <= now
-        ) {
-          missingHltb.set(appId, local.displayName);
         }
         if (
           activeMetrics.has("achievements") &&
@@ -643,6 +785,7 @@ export class CardOverlayController {
       cardsMatched: discovered.size,
       overlaysRendered,
       sampleAppIds: Array.from(discovered.values()).slice(0, 4),
+      nativeBadgeClassesResolved: this.resolvedCompatClasses.length,
     });
 
     this.syncGamepadFocus();
@@ -730,16 +873,40 @@ export class CardOverlayController {
     card: HTMLElement,
     appId: number,
     local: LocalAppData | null,
-    layout: CardSlotLayout
+    layout: CardSlotLayout,
+    nativeDetection: NativeBadgeDetection
   ): void {
     const doc = card.ownerDocument;
     if (!doc) return;
 
+    const dodgeEnabled = this.settings.nativeBadgeMode === "keep_dodge";
+    const occupiedKey = dodgeEnabled
+      ? Array.from(nativeDetection.occupiedCorners).sort().join(",")
+      : "";
+    const skipDuplicateCompat = dodgeEnabled && nativeDetection.hasNativeCompatBadge;
+    const hltbShort = formatHltbShort(
+      this.hltbCache.get(appId)?.value,
+      this.settings.hltbMetric
+    );
+
     const key = JSON.stringify([
-      appId, layout, local?.isInstalled, local?.isNonSteam, local?.deckCategory,
-      local?.minutesPlayedForever, local?.sizeOnDiskBytes, local?.reviewPercent,
-      local?.releaseYear, formatRelativeLastPlayed(local?.lastPlayedTimestamp),
-      this.protonCache.get(appId)?.value, formatHltbShort(this.hltbCache.get(appId)?.value),
+      appId,
+      layout,
+      this.settings.nativeBadgeMode,
+      this.settings.hltbMetric,
+      occupiedKey,
+      skipDuplicateCompat,
+      local?.isInstalled,
+      local?.isNonSteam,
+      local?.deckCategory,
+      local?.steamOsCompatCategory,
+      local?.minutesPlayedForever,
+      local?.sizeOnDiskBytes,
+      local?.reviewPercent,
+      local?.releaseYear,
+      formatRelativeLastPlayed(local?.lastPlayedTimestamp),
+      this.protonCache.get(appId)?.value,
+      hltbShort,
       this.achCache.get(appId)?.value?.percent,
     ]);
     const previous = this.renderStates.get(card);
@@ -747,12 +914,17 @@ export class CardOverlayController {
       return;
     }
 
-    const tl = this.renderMetricElement(doc, layout.topLeft, appId, local);
-    const tr = this.renderMetricElement(doc, layout.topRight, appId, local);
-    const bl = this.renderMetricElement(doc, layout.bottomLeft, appId, local);
-    const br = this.renderMetricElement(doc, layout.bottomRight, appId, local);
-    const barLeft = this.renderMetricElement(doc, layout.bottomBarLeft, appId, local);
-    const barRight = this.renderMetricElement(doc, layout.bottomBarRight, appId, local);
+    const renderSlot = (metric: CardMetric) => {
+      if (skipDuplicateCompat && metric === "deck_verified") return null;
+      return this.renderMetricElement(doc, metric, appId, local);
+    };
+
+    const tl = renderSlot(layout.topLeft);
+    const tr = renderSlot(layout.topRight);
+    const bl = renderSlot(layout.bottomLeft);
+    const br = renderSlot(layout.bottomRight);
+    const barLeft = renderSlot(layout.bottomBarLeft);
+    const barRight = renderSlot(layout.bottomBarRight);
     const hasBar = Boolean(barLeft || barRight);
 
     let overlay = previous?.overlay;
@@ -777,22 +949,30 @@ export class CardOverlayController {
     this.renderStates.set(card, { key, overlay });
     overlay.textContent = "";
 
-    const appendCorner = (cls: string, node: HTMLElement | null) => {
+    const appendCorner = (cls: string, corner: CardCorner, node: HTMLElement | null) => {
       if (!node) return;
       const slot = doc.createElement("div");
-      slot.className = `dcc-slot ${cls}`;
+      const dodged = dodgeEnabled && nativeDetection.occupiedCorners.has(corner);
+      slot.className = dodged ? `dcc-slot ${cls} dcc-slot-dodged` : `dcc-slot ${cls}`;
       slot.appendChild(node);
       overlay!.appendChild(slot);
     };
 
-    appendCorner("dcc-slot-tl", tl);
-    appendCorner("dcc-slot-tr", tr);
-    appendCorner("dcc-slot-bl", bl);
-    appendCorner("dcc-slot-br", br);
+    appendCorner("dcc-slot-tl", "topLeft", tl);
+    appendCorner("dcc-slot-tr", "topRight", tr);
+    appendCorner("dcc-slot-bl", "bottomLeft", bl);
+    appendCorner("dcc-slot-br", "bottomRight", br);
 
     if (hasBar) {
       const bar = doc.createElement("div");
-      bar.className = "dcc-bottom-bar";
+      const barClasses = ["dcc-bottom-bar"];
+      if (dodgeEnabled && nativeDetection.occupiedCorners.has("bottomLeft")) {
+        barClasses.push("dcc-bar-dodge-bl");
+      }
+      if (dodgeEnabled && nativeDetection.occupiedCorners.has("bottomRight")) {
+        barClasses.push("dcc-bar-dodge-br");
+      }
+      bar.className = barClasses.join(" ");
 
       const leftCell = doc.createElement("span");
       leftCell.className = "dcc-bar-cell";
@@ -817,7 +997,7 @@ export class CardOverlayController {
     if (metric === "none") return null;
 
     if (metric === "deck_verified") {
-      const info = getDeckBadgeInfo(local?.deckCategory);
+      const info = getDeckBadgeInfo(local?.deckCategory, local?.steamOsCompatCategory);
       if (!info) return null;
       const badge = doc.createElement("span");
       badge.className = `dcc-deck-circle dcc-deck-${info.tone}`;
@@ -953,7 +1133,10 @@ export class CardOverlayController {
     }
 
     if (metric === "hltb") {
-      const short = formatHltbShort(this.hltbCache.get(appId)?.value);
+      const short = formatHltbShort(
+        this.hltbCache.get(appId)?.value,
+        this.settings.hltbMetric
+      );
       if (!short) return null;
       const pill = doc.createElement("span");
       pill.className = "dcc-pill";
